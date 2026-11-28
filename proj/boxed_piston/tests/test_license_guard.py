@@ -63,7 +63,17 @@ def _assert_modules_absent(*, forbid_ocp: bool) -> None:
         pytest.fail("OCP must not be loaded on this code path")
 
 
-def _run_forbid_ocp_subprocess(body: str, *, cwd: Path) -> None:
+def _run_forbid_ocp_subprocess(
+    body: str, *, cwd: Path, forbid_ocp: bool = True
+) -> None:
+    ocp_tail = (
+        """if "OCP" in sys.modules:
+    print("OCP")
+    raise SystemExit(1)
+"""
+        if forbid_ocp
+        else ""
+    )
     code = f"""import re
 import sys
 
@@ -79,10 +89,7 @@ for mod in list(sys.modules):
     if root in BLOCKED:
         print(mod)
         raise SystemExit(1)
-if "OCP" in sys.modules:
-    print("OCP")
-    raise SystemExit(1)
-"""
+{ocp_tail}"""
     proc = subprocess.run(
         [sys.executable, "-c", code],
         cwd=cwd,
@@ -142,6 +149,24 @@ def test_cad_imports_clean() -> None:
     import OCP  # noqa: F401
 
     _assert_modules_absent(forbid_ocp=False)
+
+
+def test_read_step_subprocess_imports_clean(tmp_path: Path) -> None:
+    pytest.importorskip("OCP")
+    step_path = tmp_path / "c09.step"
+    body = f"""import sys
+from pathlib import Path
+
+sys.path.insert(0, {str(ROOT)!r})
+
+from boxrad.validation import step_fixtures as fx
+from boxrad.geom.step_io import read_step
+
+p = Path({str(step_path)!r})
+fx.c09_box(p)
+read_step(p, deflection_m=1e-4)
+"""
+    _run_forbid_ocp_subprocess(body, cwd=ROOT, forbid_ocp=False)
 
 
 _GMSH_RE = re.compile(r"\bgmsh\b", re.IGNORECASE)

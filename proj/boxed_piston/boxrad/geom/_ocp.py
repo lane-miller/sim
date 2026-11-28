@@ -93,7 +93,16 @@ def _shape_tool(doc):
     return XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
 
 
-def write_named_step(path: str | Path, parts, *, unit: str = "MM") -> None:
+def write_named_step(
+    path: str | Path,
+    parts,
+    *,
+    unit: str = "MM",
+    quiet: bool = False,
+) -> None:
+    import os
+    import sys
+
     from OCP.Interface import Interface_Static
     from OCP.STEPCAFControl import STEPCAFControl_Writer
     from OCP.STEPControl import STEPControl_Controller
@@ -103,45 +112,72 @@ def write_named_step(path: str | Path, parts, *, unit: str = "MM") -> None:
     from OCP.gp import gp_Trsf
 
     path = Path(path)
-    STEPControl_Controller.Init_s()
-    Interface_Static.SetCVal_s("write.step.unit", unit)
-    if Interface_Static.CVal_s("write.step.unit") != unit:
-        raise RuntimeError(
-            f"write.step.unit not set (requested {unit!r}, "
-            f"got {Interface_Static.CVal_s('write.step.unit')!r})"
-        )
 
-    doc = new_doc()
-    shape_tool = _shape_tool(doc)
-    ext = TCollection_ExtendedString
-
-    def _add_leaf(name: str, shape) -> None:
-        lbl = shape_tool.AddShape(shape, False)
-        TDataStd_Name.Set_s(lbl, ext(name))
-
-    def _add_assembly(name: str, children) -> None:
-        asm_lbl = shape_tool.NewShape()
-        TDataStd_Name.Set_s(asm_lbl, ext(name))
-        for child_name, child_shape, trsf in children:
-            proto = shape_tool.AddShape(child_shape, False)
-            TDataStd_Name.Set_s(proto, ext(child_name))
-            loc_trsf = gp_Trsf() if trsf is None else trsf
-            comp = shape_tool.AddComponent(
-                asm_lbl, proto, TopLoc_Location(loc_trsf)
+    def _write() -> None:
+        STEPControl_Controller.Init_s()
+        Interface_Static.SetCVal_s("write.step.unit", unit)
+        if Interface_Static.CVal_s("write.step.unit") != unit:
+            raise RuntimeError(
+                f"write.step.unit not set (requested {unit!r}, "
+                f"got {Interface_Static.CVal_s('write.step.unit')!r})"
             )
-            TDataStd_Name.Set_s(comp, ext(child_name))
-        shape_tool.UpdateAssemblies()
 
-    for name, payload in parts:
-        if isinstance(payload, list):
-            _add_assembly(name, payload)
-        else:
-            _add_leaf(name, payload)
+        doc = new_doc()
+        shape_tool = _shape_tool(doc)
+        ext = TCollection_ExtendedString
 
-    writer = STEPCAFControl_Writer()
-    writer.SetNameMode(True)
-    _ifselect_done(writer.Transfer(doc, _step_as_is()))
-    _ifselect_done(writer.Write(str(path)))
+        def _add_leaf(name: str, shape) -> None:
+            lbl = shape_tool.AddShape(shape, False)
+            TDataStd_Name.Set_s(lbl, ext(name))
+
+        def _add_assembly(name: str, children) -> None:
+            asm_lbl = shape_tool.NewShape()
+            TDataStd_Name.Set_s(asm_lbl, ext(name))
+            for child_name, child_shape, trsf in children:
+                proto = shape_tool.AddShape(child_shape, False)
+                TDataStd_Name.Set_s(proto, ext(child_name))
+                loc_trsf = gp_Trsf() if trsf is None else trsf
+                comp = shape_tool.AddComponent(
+                    asm_lbl, proto, TopLoc_Location(loc_trsf)
+                )
+                TDataStd_Name.Set_s(comp, ext(child_name))
+            shape_tool.UpdateAssemblies()
+
+        for name, payload in parts:
+            if isinstance(payload, list):
+                _add_assembly(name, payload)
+            else:
+                _add_leaf(name, payload)
+
+        writer = STEPCAFControl_Writer()
+        writer.SetNameMode(True)
+        _ifselect_done(writer.Transfer(doc, _step_as_is()))
+        _ifselect_done(writer.Write(str(path)))
+
+    if not quiet:
+        _write()
+        return
+
+    sys.stdout.flush()
+    sys.stderr.flush()
+    fd_out = os.dup(1)
+    fd_err = os.dup(2)
+    try:
+        with open(os.devnull, "w") as devnull:
+            os.dup2(devnull.fileno(), 1)
+            os.dup2(devnull.fileno(), 2)
+            _write()
+    finally:
+        try:
+            import ctypes
+
+            ctypes.CDLL(None).fflush(None)
+        except Exception:
+            pass
+        os.dup2(fd_out, 1)
+        os.dup2(fd_err, 2)
+        os.close(fd_out)
+        os.close(fd_err)
 
 
 def _child_labels(parent_label):
@@ -525,6 +561,14 @@ def fuse(a, b):
     return BRepAlgoAPI_Fuse(a, b).Shape()
 
 
+def unify_same_domain(shape):
+    from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
+
+    up = ShapeUpgrade_UnifySameDomain(shape, True, True, True)
+    up.Build()
+    return up.Shape()
+
+
 def translate(shape, v: tuple[float, float, float]):
     from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
     from OCP.gp import gp_Trsf, gp_Vec
@@ -572,7 +616,11 @@ def planar_face_circle(
     radius: float,
     normal: tuple[float, float, float] = (0.0, 0.0, 1.0),
 ):
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.BRepBuilderAPI import (
+        BRepBuilderAPI_MakeEdge,
+        BRepBuilderAPI_MakeFace,
+        BRepBuilderAPI_MakeWire,
+    )
     from OCP.gp import gp_Ax2, gp_Circ, gp_Dir, gp_Pnt
 
     cx, cy, cz = center
@@ -581,7 +629,9 @@ def planar_face_circle(
         gp_Ax2(gp_Pnt(cx, cy, cz), gp_Dir(nx, ny, nz)),
         radius,
     )
-    return BRepBuilderAPI_MakeFace(circ).Face()
+    edge = BRepBuilderAPI_MakeEdge(circ).Edge()
+    wire = BRepBuilderAPI_MakeWire(edge).Wire()
+    return BRepBuilderAPI_MakeFace(wire).Face()
 
 
 def remove_face_shell(solid, k: int):

@@ -53,7 +53,7 @@ def test_box_mm_write_read_roundtrip(tmp_path: Path) -> None:
     dx, dy, dz = _BOX_MM
     path = tmp_path / "box_mm.step"
     box = ocp.make_box(dx, dy, dz, (0.0, 0.0, 0.0))
-    ocp.write_named_step(path, [("enclosure", box)], unit="MM")
+    ocp.write_named_step(path, [("enclosure", box)], unit="MM", quiet=True)
     leaves = ocp.read_leaves(path)
     assert len(leaves) == 1
     leaf = leaves[0]
@@ -71,8 +71,8 @@ def test_box_inch_write_matches_mm_geometry(tmp_path: Path) -> None:
     path_mm = tmp_path / "box_mm.step"
     path_in = tmp_path / "box_inch.step"
     box = ocp.make_box(dx, dy, dz, (0.0, 0.0, 0.0))
-    ocp.write_named_step(path_mm, [("enclosure", box)], unit="MM")
-    ocp.write_named_step(path_in, [("enclosure", box)], unit="INCH")
+    ocp.write_named_step(path_mm, [("enclosure", box)], unit="MM", quiet=True)
+    ocp.write_named_step(path_in, [("enclosure", box)], unit="INCH", quiet=True)
     leaf_in = ocp.read_leaves(path_in)[0]
     want_bbox = (0.0, 0.0, 0.0, dx, dy, dz)
     assert _bbox_close(ocp.bbox(leaf_in.shape_mm_located), want_bbox, 1e-9)
@@ -91,7 +91,9 @@ def test_nested_assembly_translation(tmp_path: Path) -> None:
     path = tmp_path / "nested.step"
     box = ocp.make_box(dx, dy, dz, (0.0, 0.0, 0.0))
     trsf = ocp.make_translation(_TRANS)
-    ocp.write_named_step(path, [("asm", [("enclosure", box, trsf)])], unit="MM")
+    ocp.write_named_step(
+        path, [("asm", [("enclosure", box, trsf)])], unit="MM", quiet=True
+    )
     leaves = ocp.read_leaves(path)
     assert len(leaves) == 1
     leaf = leaves[0]
