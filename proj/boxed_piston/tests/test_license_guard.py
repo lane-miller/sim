@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -62,6 +63,42 @@ def _assert_modules_absent(*, forbid_ocp: bool) -> None:
         pytest.fail("OCP must not be loaded on this code path")
 
 
+def _run_forbid_ocp_subprocess(body: str, *, cwd: Path) -> None:
+    code = f"""import re
+import sys
+
+BLOCKED = {BLOCKED!r}
+
+def _normalize_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+{body}
+
+for mod in list(sys.modules):
+    root = _normalize_name(mod.split(".", 1)[0])
+    if root in BLOCKED:
+        print(mod)
+        raise SystemExit(1)
+if "OCP" in sys.modules:
+    print("OCP")
+    raise SystemExit(1)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if proc.returncode != 0:
+        pytest.fail(
+            "forbid_ocp guard subprocess failed "
+            f"(returncode={proc.returncode})\n"
+            f"stdout:\n{proc.stdout}\n"
+            f"stderr:\n{proc.stderr}"
+        )
+
+
 def test_pyproject_extras_clean() -> None:
     for extra, req in _iter_pyproject_requirements():
         name = _normalize_name(_dependency_name(req))
@@ -69,20 +106,35 @@ def test_pyproject_extras_clean() -> None:
 
 
 def test_box_path_imports_clean(tmp_path: Path) -> None:
-    import boxrad  # noqa: F401
-    from boxrad.runner import run
-
     out = tmp_path / "dry.h5"
-    summary = run(DEFAULT_CONFIG, out_path=out, dry_run=True, progress=False)
-    assert isinstance(summary, dict)
-    _assert_modules_absent(forbid_ocp=True)
+    body = f"""import sys
+from pathlib import Path
+
+sys.path.insert(0, {str(ROOT)!r})
+
+import boxrad  # noqa: F401
+from boxrad.runner import run
+
+summary = run(
+    Path({str(DEFAULT_CONFIG)!r}),
+    out_path=Path({str(out)!r}),
+    dry_run=True,
+    progress=False,
+)
+assert isinstance(summary, dict)
+"""
+    _run_forbid_ocp_subprocess(body, cwd=tmp_path)
 
 
-def test_geom_imports_clean() -> None:
+def test_geom_imports_clean(tmp_path: Path) -> None:
     pytest.importorskip("manifold3d")
-    import manifold3d  # noqa: F401
+    body = f"""import sys
 
-    _assert_modules_absent(forbid_ocp=True)
+sys.path.insert(0, {str(ROOT)!r})
+
+import manifold3d  # noqa: F401
+"""
+    _run_forbid_ocp_subprocess(body, cwd=tmp_path)
 
 
 def test_cad_imports_clean() -> None:
