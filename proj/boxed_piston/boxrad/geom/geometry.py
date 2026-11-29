@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
@@ -300,16 +301,23 @@ def clearance_warnings(
     return warnings
 
 
-def build_geometry(cfg: Config, tol: float = 1e-5) -> Geometry | None:
+def build_geometry(
+    cfg: Config,
+    tol: float = 1e-5,
+    *,
+    config_dir: Path | None = None,
+) -> Geometry | None:
     tag = cfg.geometry
     if tag == "baffle":
         return None
-    if tag == "step":
-        raise NotImplementedError("STEP ingest lands in v0.3 step 11")
     if tag == "box":
         geom = from_box(cfg, tol=tol)
     elif tag == "parametric":
         geom = from_parametric(cfg, tol=tol)
+    elif tag == "step":
+        from boxrad.geom.step_geometry import from_step
+
+        geom = from_step(cfg, config_dir=config_dir, tol=tol)
     else:
         raise ValueError(f"unsupported geometry {tag!r}")
     for rd in geom.radiators:

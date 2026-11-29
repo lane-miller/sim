@@ -249,7 +249,7 @@ def multirad_output_path(base: Path, j: int, rad_name: str) -> Path:
 def dry_run_geom(cfg: Config, *, out_path: Path | None = None) -> dict[str, Any]:
     geometry = build_geometry(cfg)
     if geometry is None:
-        raise ValueError("dry_run_geom requires parametric geometry")
+        raise ValueError("dry_run_geom requires buildable geometry")
     derived, gg, fractions, _ = _derive_geom_with_cfl_resolution(cfg, geometry)
     errors, warnings = validate_geom(cfg, derived, geometry)
     if errors:

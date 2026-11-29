@@ -204,8 +204,8 @@ def test_s2_bookshelf_parse_and_guard() -> None:
         ),
         (
             {"geometry": "step", "parts": [
-                {"step": {"file": "a.step"}},
-                {"step": {"file": "b.step"}},
+                {"step": {"file": "a.step", "solid_parts": ["a"]}},
+                {"step": {"file": "b.step", "solid_parts": ["b"]}},
             ], "radiators": [{"name": "r", "part": "face"}],
              "radiator": {"shape": "circle", "dims": [0.1]}},
             "exactly one step",

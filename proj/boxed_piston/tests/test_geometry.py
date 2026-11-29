@@ -213,9 +213,9 @@ def test_build_geometry_baffle_and_step() -> None:
     step = Config.from_dict(
         {
             "geometry": "step",
-            "parts": [{"step": {"file": "x.step"}}],
+            "parts": [{"step": {"file": "x.step", "solid_parts": ["speaker"]}}],
             "radiators": [{"name": "r", "part": "face", "position": [0, 0, 0]}],
         }
     )
-    with pytest.raises(NotImplementedError):
+    with pytest.raises((FileNotFoundError, ValueError, OSError)):
         geometry.build_geometry(step)

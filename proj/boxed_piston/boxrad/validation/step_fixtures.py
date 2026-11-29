@@ -42,6 +42,12 @@ def _c09_defaults() -> dict[str, Any]:
     }
 
 
+def c09_box_center_cad_m() -> tuple[float, float, float]:
+    """Center of the c09 / c09_named ``speaker`` box in CAD coordinates (meters)."""
+    d = _c09_defaults()
+    return (-d["x_c"], -d["y_c"], -0.5 * d["D"])
+
+
 def _c09_enclosure_mm(
     W_m: float,
     H_m: float,
@@ -60,8 +66,7 @@ def _c09_enclosure_mm(
 
 def _c09_radiator_mm(rad_w_m: float, rad_h_m: float):
     rw, rh = rad_w_m * 1e3, rad_h_m * 1e3
-    face = ocp.planar_face_rect((-0.5 * rw, -0.5 * rh, 0.0), rw, rh)
-    return ocp.prism_of_face(face, (0.0, 0.0, _SKIN_MM))
+    return ocp.make_box(rw, rh, _SKIN_MM, (-0.5 * rw, -0.5 * rh, 0.0))
 
 
 def c09_box(
@@ -129,26 +134,230 @@ def open_shell(path: str | Path) -> None:
     ocp.write_named_step(path, [("enclosure", shell)], unit="MM", quiet=True)
 
 
+def _box_at_center(center_m, size_m):
+    cx, cy, cz = center_m
+    sx, sy, sz = size_m
+    sx, sy, sz = sx * 1e3, sy * 1e3, sz * 1e3
+    cx, cy, cz = cx * 1e3, cy * 1e3, cz * 1e3
+    ox = cx - 0.5 * sx
+    oy = cy - 0.5 * sy
+    oz = cz - 0.5 * sz
+    return ocp.make_box(sx, sy, sz, (ox, oy, oz))
+
+
+def box_on_slab_with_skin(path: str | Path) -> None:
+    box_c = (0.0, 0.0, 0.15)
+    box_s = (0.20, 0.25, 0.30)
+    slab_c = (0.06, 0.0, -0.015)
+    slab_s = (0.40, 0.35, 0.03)
+    b = _box_at_center(box_c, box_s)
+    s = _box_at_center(slab_c, slab_s)
+    z_top = (box_c[2] + 0.5 * box_s[2]) * 1e3
+    ox = -0.5 * box_s[0] * 1e3
+    oy = -0.5 * box_s[1] * 1e3
+    skin = ocp.make_box(
+        box_s[0] * 1e3,
+        box_s[1] * 1e3,
+        _SKIN_MM,
+        (ox, oy, z_top - _SKIN_MM),
+    )
+    ocp.write_named_step(
+        path,
+        [("speaker", b), ("platform", s), ("woofer_skin", skin)],
+        unit="MM",
+        quiet=True,
+    )
+
+
 def box_on_slab(path: str | Path) -> None:
     box_c = (0.0, 0.0, 0.15)
     box_s = (0.20, 0.25, 0.30)
     slab_c = (0.06, 0.0, -0.015)
     slab_s = (0.40, 0.35, 0.03)
+    b = _box_at_center(box_c, box_s)
+    s = _box_at_center(slab_c, slab_s)
+    enc = ocp.compound([b, s])
+    ocp.write_named_step(
+        path,
+        [("enclosure", enc)],
+        unit="MM",
+        quiet=True,
+    )
 
-    def _box_at(center_m, size_m):
-        cx, cy, cz = center_m
-        sx, sy, sz = size_m
-        sx, sy, sz = sx * 1e3, sy * 1e3, sz * 1e3
-        cx, cy, cz = cx * 1e3, cy * 1e3, cz * 1e3
-        ox = cx - 0.5 * sx
-        oy = cy - 0.5 * sy
-        oz = cz - 0.5 * sz
-        return ocp.make_box(sx, sy, sz, (ox, oy, oz))
 
-    b = _box_at(box_c, box_s)
-    s = _box_at(slab_c, slab_s)
-    compound = ocp.compound([b, s])
-    ocp.write_named_step(path, [("enclosure", compound)], unit="MM", quiet=True)
+def box_sunk_5mm(path: str | Path) -> None:
+    box_c = (0.0, 0.0, 0.15 - 0.005)
+    box_s = (0.20, 0.25, 0.30)
+    slab_c = (0.06, 0.0, -0.015)
+    slab_s = (0.40, 0.35, 0.03)
+    b = _box_at_center(box_c, box_s)
+    s = _box_at_center(slab_c, slab_s)
+    ocp.write_named_step(
+        path,
+        [("speaker", b), ("platform", s)],
+        unit="MM",
+        quiet=True,
+    )
+
+
+def cylinder_above_slab(path: str | Path) -> None:
+    """S6-like: cylinder body 30 mm above platform."""
+    slab_c = (0.0, 0.0, -0.0125)
+    slab_s = (0.30, 0.30, 0.025)
+    platform = _box_at_center(slab_c, slab_s)
+    r_mm = 0.5 * 0.15 * 1e3
+    h_mm = 0.20 * 1e3
+    z_c_mm = 0.13 * 1e3
+    body = ocp.make_cylinder(
+        r_mm,
+        h_mm,
+        (0.0, 0.0, z_c_mm - 0.5 * h_mm),
+        (0.0, 0.0, 1.0),
+    )
+    z_bot_mm = (0.03) * 1e3
+    skin = ocp.make_cylinder(
+        0.5 * 0.10 * 1e3,
+        _SKIN_MM,
+        (0.0, 0.0, z_bot_mm),
+        (0.0, 0.0, -1.0),
+    )
+    ocp.write_named_step(
+        path,
+        [("body", body), ("platform", platform), ("woofer_skin", skin)],
+        unit="MM",
+        quiet=True,
+    )
+
+
+def _c09_enclosure_only():
+    sx, sy, sz = 0.2 * 1e3, 0.15 * 1e3, 0.25 * 1e3
+    ox, oy, oz = (-0.13 * 1e3, -0.095 * 1e3, -0.25 * 1e3)
+    return ocp.make_box(sx, sy, sz, (ox, oy, oz))
+
+
+def c09_named(path: str | Path, unit: str = "MM") -> None:
+    """STEP twin of showcase s3p: box pose and centered radiator at the world origin."""
+    enc = _c09_enclosure_only()
+    rw, rh = 0.08 * 1e3, 0.06 * 1e3
+    rad = ocp.make_box(rw, rh, _SKIN_MM, (-0.5 * rw, -0.5 * rh, 0.0))
+    ocp.write_named_step(
+        path,
+        [("speaker", enc), ("woofer_skin", rad)],
+        unit=unit,
+        quiet=True,
+    )
+
+
+def c09_l_skin(path: str | Path, unit: str = "MM") -> None:
+    """L-shaped flat skin on the c09 front face (single +Z prism, CAD z=0 base)."""
+    enc = _c09_enclosure_only()
+    ring = [
+        (-40.0, -30.0),
+        (40.0, -30.0),
+        (40.0, -10.0),
+        (-20.0, -10.0),
+        (-20.0, 30.0),
+        (-40.0, 30.0),
+    ]
+    rad = ocp.make_prism_polygon_xy(ring, _SKIN_MM, z0=0.0)
+    ocp.write_named_step(
+        path,
+        [("speaker", enc), ("woofer_skin", rad)],
+        unit=unit,
+        quiet=True,
+    )
+
+
+def c09_circle_skin(path: str | Path, unit: str = "MM") -> None:
+    """Circular flat skin on the c09 front face (single circular wire, +Z prism)."""
+    enc = _c09_enclosure_only()
+    face = ocp.planar_face_circle((0.0, 0.0, 0.0), 40.0)
+    rad = ocp.prism_of_face(face, (0.0, 0.0, _SKIN_MM))
+    ocp.write_named_step(
+        path,
+        [("speaker", enc), ("woofer_skin", rad)],
+        unit=unit,
+        quiet=True,
+    )
+
+
+def _cyl_boss_body_and_skin(*, skin_d_mm: float, skin_offset_mm: float, skin_thick_mm: float):
+    r_mm = 0.5 * _CYL_BOSS_D_M * 1e3
+    h_mm = _CYL_BOSS_L_M * 1e3
+    w_y_mm = _BOSS_W_Y_MM
+    w_z_mm = _BOSS_W_Z_MM
+    x_in_mm = _cyl_boss_x_in_mm(r_mm, w_y_mm, tangent=False)
+    x_out_mm = r_mm + _BOSS_T_MM
+    dx_mm = x_out_mm - x_in_mm
+    z_c = -0.5 * h_mm
+    oz = z_c - 0.5 * w_z_mm
+    main = ocp.make_cylinder(r_mm, h_mm, (0.0, 0.0, -h_mm), (0.0, 0.0, 1.0))
+    boss = ocp.make_box(dx_mm, w_y_mm, w_z_mm, (x_in_mm, -0.5 * w_y_mm, oz))
+    body = ocp.unify_same_domain(ocp.fuse(main, boss))
+    skin_r_mm = 0.5 * skin_d_mm
+    center = (x_out_mm + skin_offset_mm, 0.0, z_c)
+    skin = ocp.make_cylinder(
+        skin_r_mm,
+        skin_thick_mm,
+        center,
+        (1.0, 0.0, 0.0),
+    )
+    return body, skin
+
+
+def skin_offset_1mm(path: str | Path) -> None:
+    body, skin = _cyl_boss_body_and_skin(
+        skin_d_mm=_BOSS_SKIN_D_MM,
+        skin_offset_mm=1.0,
+        skin_thick_mm=_SKIN_MM,
+    )
+    ocp.write_named_step(
+        path,
+        [("enclosure", body), ("woofer_skin", skin)],
+        unit="MM",
+        quiet=True,
+    )
+
+
+def skin_oversized_90mm(path: str | Path) -> None:
+    body, skin = _cyl_boss_body_and_skin(
+        skin_d_mm=90.0,
+        skin_offset_mm=0.0,
+        skin_thick_mm=_SKIN_MM,
+    )
+    ocp.write_named_step(
+        path,
+        [("enclosure", body), ("woofer_skin", skin)],
+        unit="MM",
+        quiet=True,
+    )
+
+
+def skin_thick_1mm(path: str | Path) -> None:
+    body, skin = _cyl_boss_body_and_skin(
+        skin_d_mm=_BOSS_SKIN_D_MM,
+        skin_offset_mm=0.0,
+        skin_thick_mm=1.0,
+    )
+    ocp.write_named_step(
+        path,
+        [("enclosure", body), ("woofer_skin", skin)],
+        unit="MM",
+        quiet=True,
+    )
+
+
+def unused_extra_leaf(path: str | Path) -> None:
+    d = _c09_defaults()
+    enc = _c09_enclosure_mm(d["W"], d["H"], d["D"], d["x_c"], d["y_c"])
+    rad = _c09_radiator_mm(d["rad_w"], d["rad_h"])
+    spare = ocp.make_box(50.0, 50.0, 50.0, (500.0, 0.0, 0.0))
+    ocp.write_named_step(
+        path,
+        [("speaker", enc), ("woofer_skin", rad), ("spare_bracket", spare)],
+        unit="MM",
+        quiet=True,
+    )
 
 
 def _cyl_boss_x_in_mm(r_mm: float, w_y_mm: float, *, tangent: bool) -> float:
@@ -213,12 +422,12 @@ def _write_cyl_boss(path: str | Path, *, tangent: bool) -> None:
     boss = ocp.make_box(dx_mm, w_y_mm, w_z_mm, (x_in_mm, -0.5 * w_y_mm, oz))
     body = ocp.unify_same_domain(ocp.fuse(main, boss))
     skin_r_mm = 0.5 * _BOSS_SKIN_D_MM
-    skin_face = ocp.planar_face_circle(
-        (x_out_mm, 0.0, z_c),
+    skin = ocp.make_cylinder(
         skin_r_mm,
+        _SKIN_MM,
+        (x_out_mm, 0.0, z_c),
         (1.0, 0.0, 0.0),
     )
-    skin = ocp.prism_of_face(skin_face, (_SKIN_MM, 0.0, 0.0))
     ocp.write_named_step(
         path,
         [("enclosure", body), ("radiator", skin)],

@@ -122,9 +122,11 @@ def test_box_on_slab_two_solids(tmp_path: Path, deflection_m: float) -> None:
     model = read_step(p, deflection_m=deflection_m)
     enc = model.part("enclosure")
     assert enc.n_solids == 2
-    assert enc.closed_report["n_components"] == 2
     assert enc.closed_report["n_boundary_edges"] == 0
-    assert any("overlap/disjointness not checked" in w for w in model.warnings)
+    assert enc.closed_report["n_components"] == 2
+    assert any(
+        "overlap/disjointness not checked" in w for w in model.warnings
+    )
 
 
 def test_plain_cylinder_closed_and_volume_gate(

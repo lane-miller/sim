@@ -49,8 +49,9 @@ class PrimitiveSpec:
 @dataclass(frozen=True)
 class StepPartSpec:
     file: str
-    enclosure_part: str = "enclosure"
+    solid_parts: tuple[str, ...]
     placement: Pose | None = None
+    deflection_m: float | None = None
 
 
 @dataclass(frozen=True)
@@ -84,7 +85,7 @@ def check_geometry_v03_guards(cfg: Any) -> None:
     if spec.tag == "parametric":
         return
     if spec.tag == "step":
-        raise NotImplementedError("parametric/STEP geometry lands in v0.3 step 3+")
+        return
     if spec.tag in ("box", "baffle"):
         if len(spec.radiators) > 1:
             raise NotImplementedError("multi-radiator lands in v0.3 step 8")
@@ -217,11 +218,22 @@ def _parse_step_part(entry: dict[str, Any], *, ctx: str) -> StepPartSpec:
     file_name = raw.get("file")
     if not file_name:
         raise ValueError(f"{ctx}: step.file is required")
-    enclosure = raw.get("enclosure_part", "enclosure")
+    solid_raw = raw.get("solid_parts")
+    if not isinstance(solid_raw, list) or not solid_raw:
+        raise ValueError(f"{ctx}: step.solid_parts must be a non-empty list")
+    solid_parts = tuple(str(x) for x in solid_raw)
     placement = None
     if "placement" in raw:
         placement = Pose.from_dict(raw["placement"])
-    return StepPartSpec(file=str(file_name), enclosure_part=str(enclosure), placement=placement)
+    deflection_m = raw.get("deflection_m")
+    if deflection_m is not None:
+        deflection_m = float(deflection_m)
+    return StepPartSpec(
+        file=str(file_name),
+        solid_parts=solid_parts,
+        placement=placement,
+        deflection_m=deflection_m,
+    )
 
 
 def _parse_radiator_entry(entry: dict[str, Any], *, ctx: str) -> RadiatorSpec:

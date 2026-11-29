@@ -81,9 +81,21 @@ def _shape_D(shape: ShapeSpec) -> float:
     raise ValueError(f"unsupported radiator shape kind {shape.kind!r}")
 
 
-def _radiator_D_min(spec: GeometrySpec) -> float:
+def _radiator_D_min(spec: GeometrySpec, geometry: Geometry | None = None) -> float:
     dims = [_shape_D(rd.shape) for rd in spec.radiators if rd.shape is not None]
     if not dims:
+        if geometry is not None and geometry.radiators:
+            from boxrad.geom.poly2d import outline_min_width
+
+            widths = [
+                outline_min_width(rd.outline)
+                for rd in geometry.radiators
+                if rd.outline is not None
+            ]
+            if widths:
+                return min(widths)
+            areas = [max(float(rd.area), 1e-30) for rd in geometry.radiators]
+            return min(2.0 * math.sqrt(a / math.pi) for a in areas)
         raise ValueError("no radiator shapes in geometry_spec")
     return min(dims)
 
@@ -199,7 +211,7 @@ def derive_geom(
     cpml_cells = num.cpml_cells
 
     if spec.radiators:
-        D_min = _radiator_D_min(spec)
+        D_min = _radiator_D_min(spec, geometry)
     else:
         D_min = _radiator_D(cfg.radiator)
     f_ka10 = 10.0 * c / (math.pi * D_min)

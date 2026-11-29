@@ -523,6 +523,18 @@ def ray_mesh_nearest(
     )
 
 
+def mesh_intersection_volume(a: TriMesh, b: TriMesh) -> float:
+    """Intersection volume of two closed meshes (manifold3d, float64)."""
+    try:
+        import manifold3d
+    except ImportError as exc:
+        raise ImportError(_GEOM_IMPORT_ERR) from exc
+    ma = trimesh_to_manifold(a)
+    mb = trimesh_to_manifold(b)
+    inter = manifold3d.Manifold.batch_boolean([ma, mb], manifold3d.OpType.Intersect)
+    return float(inter.volume())
+
+
 def union_meshes(meshes: list[TriMesh]) -> TriMesh:
     if len(meshes) == 1:
         return meshes[0]

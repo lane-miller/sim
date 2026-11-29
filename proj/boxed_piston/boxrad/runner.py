@@ -378,12 +378,14 @@ def run(
             from boxrad.report import format_geom_report, geom_report
 
             cfg_path = Path(cfg_source) if isinstance(cfg_source, (str, Path)) else None
+            config_dir = cfg_path.parent if cfg_path is not None else None
             summary = dry_run_geom(config, out_path=dest)
             report = geom_report(
                 config,
                 out_path=dest,
                 cfg_path=cfg_path,
                 ram_limit_bytes=ram_limit_bytes,
+                config_dir=config_dir,
             )
             summary["report"] = report
             print(format_geom_report(report), end="")
@@ -394,7 +396,9 @@ def run(
         from boxrad.geomop import GeomOpCache
         from boxrad.geomrec import GeomRecorder
 
-        geometry = build_geometry(config)
+        cfg_path = Path(cfg_source) if isinstance(cfg_source, (str, Path)) else None
+        config_dir = cfg_path.parent if cfg_path is not None else None
+        geometry = build_geometry(config, config_dir=config_dir)
         if geometry is None:
             raise ValueError("parametric run requires buildable geometry")
         derived, _gg = derive_geom(config, geometry)

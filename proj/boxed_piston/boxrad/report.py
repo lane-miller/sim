@@ -197,6 +197,7 @@ def geom_report(
     out_path: Path | None = None,
     ram_limit_bytes: float = DEFAULT_RAM_LIMIT_BYTES,
     cfg_path: Path | None = None,
+    config_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Full pre-run report for parametric / STEP (JSON-serializable)."""
     errors: list[str] = []
@@ -220,18 +221,11 @@ def geom_report(
 
     geometry: Geometry | None = None
     try:
-        geometry = build_geometry(cfg)
+        if config_dir is None and cfg_path is not None:
+            config_dir = cfg_path.parent
+        geometry = build_geometry(cfg, config_dir=config_dir)
     except (ValueError, NotImplementedError, AssertionError) as exc:
         errors.append(str(exc))
-        prov = report["geometry"]
-        if tag == "step":
-            spec = cfg.geometry_spec
-            if spec is not None:
-                step_meta = getattr(spec, "step", None)
-                if step_meta is not None:
-                    prov["step_file"] = getattr(step_meta, "path", None)
-                    prov["step_units"] = getattr(step_meta, "units", None)
-                    prov["step_sha256"] = getattr(step_meta, "sha256", None)
         report["errors"] = _dedupe(errors)
         report["warnings"] = _dedupe(warnings)
         return report
@@ -250,12 +244,11 @@ def geom_report(
         "provenance": dict(geometry.provenance),
     }
     if tag == "step":
-        spec = cfg.geometry_spec
-        step_meta = getattr(spec, "step", None) if spec is not None else None
-        if step_meta is not None:
-            gsec["file"] = getattr(step_meta, "path", None)
-            gsec["units"] = getattr(step_meta, "units", None)
-            gsec["sha256"] = getattr(step_meta, "sha256", None)
+        prov = geometry.provenance
+        gsec["file"] = prov.get("file")
+        gsec["units"] = prov.get("declared_unit")
+        gsec["sha256"] = prov.get("sha256")
+        gsec["placement_exact_permutation"] = prov.get("placement_exact_permutation")
     report["geometry"] = gsec
 
     derived = None
@@ -478,9 +471,17 @@ def format_geom_report(d: dict[str, Any]) -> str:
         lines.append(
             f"  plane {pl['axis']}{pl['side']}: offset {_sigfig4(pl['offset_m'])} m"
         )
-    for key in ("file", "units", "sha256"):
-        if g.get(key) is not None:
-            lines.append(f"  step_{key}: {g[key]}")
+    prov = g.get("provenance") or {}
+    if prov.get("builder") == "step" or g.get("tag") == "step":
+        if g.get("file") is not None:
+            lines.append(f"  step file: {g['file']}")
+        if g.get("units") is not None:
+            lines.append(f"  step unit: {g['units']}")
+        ep = g.get("placement_exact_permutation")
+        if ep is None:
+            ep = prov.get("placement_exact_permutation")
+        if ep is not None:
+            lines.append(f"  placement exact permutation: {'yes' if ep else 'no'}")
     lines.append("")
 
     lines.append("=== Radiators ===")

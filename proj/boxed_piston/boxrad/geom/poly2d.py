@@ -318,6 +318,57 @@ def triangulate_convex_fan(ring: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return verts, tris
 
 
+def _convex_hull_2d(pts: np.ndarray) -> np.ndarray:
+    p = np.asarray(pts, dtype=_F64)
+    if p.shape[0] <= 1:
+        return p.copy()
+    order = np.lexsort((p[:, 1], p[:, 0]))
+    p = p[order]
+
+    def cross(o: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+        return float((a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]))
+
+    lower: list[np.ndarray] = []
+    for pt in p:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], pt) <= 0.0:
+            lower.pop()
+        lower.append(pt)
+    upper: list[np.ndarray] = []
+    for pt in p[::-1]:
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], pt) <= 0.0:
+            upper.pop()
+        upper.append(pt)
+    hull = np.asarray(lower[:-1] + upper[:-1], dtype=_F64)
+    return hull
+
+
+def _convex_min_width(hull: np.ndarray) -> float:
+    """Minimum parallel caliper width of a convex polygon."""
+    h = np.asarray(hull, dtype=_F64)
+    n = h.shape[0]
+    if n < 2:
+        return 0.0
+    if n == 2:
+        return float(np.linalg.norm(h[1] - h[0]))
+    best = math.inf
+    for i in range(n):
+        j = (i + 1) % n
+        edge = h[j] - h[i]
+        el = float(np.linalg.norm(edge))
+        if el < 1e-30:
+            continue
+        normal = np.array([-edge[1], edge[0]], dtype=_F64) / el
+        proj = h @ normal
+        best = min(best, float(np.max(proj) - np.min(proj)))
+    return best
+
+
+def outline_min_width(outline: Outline) -> float:
+    """Smallest characteristic width (m) from the outer ring (brief §2 / v0.3)."""
+    hull = _convex_hull_2d(outline.outer)
+    return _convex_min_width(hull)
+
+
 def triangulate(outline: Outline) -> tuple[np.ndarray, np.ndarray]:
     if not outline.holes and _is_convex(outline.outer):
         return triangulate_convex_fan(outline.outer)

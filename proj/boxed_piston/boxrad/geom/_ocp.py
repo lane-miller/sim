@@ -593,6 +593,22 @@ def prism_of_face(face, vec: tuple[float, float, float]):
     return BRepPrimAPI_MakePrism(face, gp_Vec(vec[0], vec[1], vec[2])).Shape()
 
 
+def make_prism_polygon_xy(
+    ring_mm: list[tuple[float, float]],
+    height_mm: float,
+    z0: float = 0.0,
+):
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon
+    from OCP.gp import gp_Pnt
+
+    poly = BRepBuilderAPI_MakePolygon()
+    for x, y in ring_mm:
+        poly.Add(gp_Pnt(float(x), float(y), float(z0)))
+    poly.Close()
+    face = BRepBuilderAPI_MakeFace(poly.Wire()).Face()
+    return prism_of_face(face, (0.0, 0.0, float(height_mm)))
+
+
 def planar_face_rect(
     origin: tuple[float, float, float],
     dx: float,
@@ -652,6 +668,127 @@ def remove_face_shell(solid, k: int):
             sewer.Add(face)
     sewer.Perform()
     return sewer.SewedShape()
+
+
+def iter_solids(shape):
+    from OCP.TopAbs import TopAbs_SOLID
+    from OCP.TopExp import TopExp_Explorer
+
+    exp = TopExp_Explorer(shape, TopAbs_SOLID)
+    while exp.More():
+        yield _topods_cast("Solid", exp.Current())
+        exp.Next()
+
+
+def iterate_faces(shape):
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+
+    exp = TopExp_Explorer(shape, TopAbs_FACE)
+    while exp.More():
+        yield _topods_cast("Face", exp.Current())
+        exp.Next()
+
+
+def solid_compound(shapes):
+    from OCP.BRep import BRep_Builder
+    from OCP.TopoDS import TopoDS_Compound
+
+    if not shapes:
+        raise ValueError("solid_compound requires at least one shape")
+    if len(shapes) == 1:
+        return shapes[0]
+    builder = BRep_Builder()
+    comp = TopoDS_Compound()
+    builder.MakeCompound(comp)
+    for shp in shapes:
+        builder.Add(comp, shp)
+    return comp
+
+
+def point_vertex_mm(x: float, y: float, z: float):
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+    from OCP.gp import gp_Pnt
+
+    return BRepBuilderAPI_MakeVertex(gp_Pnt(x, y, z)).Vertex()
+
+
+def distance_point_shape(shape_mm, point_mm) -> float:
+    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+
+    px, py, pz = point_mm
+    vtx = point_vertex_mm(px, py, pz)
+    dist = BRepExtrema_DistShapeShape(vtx, shape_mm)
+    dist.Perform()
+    if not dist.IsDone():
+        raise RuntimeError("BRepExtrema_DistShapeShape failed")
+    return float(dist.Value()) * 1e-3
+
+
+def face_surface_kind(face):
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+
+    return BRepAdaptor_Surface(face).GetType()
+
+
+def discretize_wire_points(wire, deflection_mm: float) -> list[tuple[float, float, float]]:
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepTools import BRepTools_WireExplorer
+    from OCP.GCPnts import GCPnts_QuasiUniformDeflection
+    from OCP.GeomAbs import GeomAbs_Line, GeomAbs_Shape
+    from OCP.gp import gp_Pnt
+
+    def _append_pnt(p: gp_Pnt) -> None:
+        pts.append((float(p.X()), float(p.Y()), float(p.Z())))
+
+    pts: list[tuple[float, float, float]] = []
+    explorer = BRepTools_WireExplorer(wire)
+    first_edge = True
+    while explorer.More():
+        edge = explorer.Current()
+        curve = BRepAdaptor_Curve(edge)
+        if curve.GetType() == GeomAbs_Line:
+            _append_pnt(BRep_Tool.Pnt_s(explorer.CurrentVertex()))
+        else:
+            dis = GCPnts_QuasiUniformDeflection(
+                curve,
+                deflection_mm,
+                GeomAbs_Shape.GeomAbs_C1,
+            )
+            if not dis.IsDone():
+                raise RuntimeError("wire deflection discretization failed")
+            for i in range(1, dis.NbPoints() + 1):
+                if not first_edge and i == 1:
+                    continue
+                _append_pnt(dis.Value(i))
+        first_edge = False
+        explorer.Next()
+    return pts
+
+
+def transform_shape(shape, R_m: np.ndarray, t_m: np.ndarray):
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    from OCP.gp import gp_Trsf
+
+    R = np.asarray(R_m, dtype=_F64).reshape(3, 3)
+    t = np.asarray(t_m, dtype=_F64).reshape(3) * 1e3
+    trsf = gp_Trsf()
+    trsf.SetValues(
+        float(R[0, 0]),
+        float(R[0, 1]),
+        float(R[0, 2]),
+        float(t[0]),
+        float(R[1, 0]),
+        float(R[1, 1]),
+        float(R[1, 2]),
+        float(t[1]),
+        float(R[2, 0]),
+        float(R[2, 1]),
+        float(R[2, 2]),
+        float(t[2]),
+    )
+    return BRepBuilderAPI_Transform(shape, trsf, True).Shape()
 
 
 def compound(shapes):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
@@ -149,6 +150,54 @@ def test_cad_imports_clean() -> None:
     import OCP  # noqa: F401
 
     _assert_modules_absent(forbid_ocp=False)
+
+
+def test_step_build_subprocess_imports_clean(tmp_path: Path) -> None:
+    pytest.importorskip("OCP")
+    from boxrad.validation import step_fixtures as fx
+
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    step_path = cfg_dir / "model.step"
+    fx.c09_named(step_path)
+    cfg_path = cfg_dir / "run.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "geometry": "step",
+                "air": {"c": 343.0, "rho": 1.204},
+                "band": {"f_min": 50.0, "f_max": 3000.0},
+                "numerics": {"h_override": 0.005, "cells_across_radiator": 10},
+                "output": {"path": ""},
+                "radiator": {"shape": "rect", "dims": [0.08, 0.06]},
+                "parts": [
+                    {
+                        "step": {
+                            "file": "model.step",
+                            "solid_parts": ["speaker"],
+                        }
+                    }
+                ],
+                "radiators": [{"name": "woofer", "part": "woofer_skin", "motion": "axial"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    body = f"""import sys
+import warnings
+from pathlib import Path
+
+sys.path.insert(0, {str(ROOT)!r})
+
+from boxrad.config import Config
+from boxrad.geom.geometry import build_geometry
+
+cfg = Config.from_json(Path({str(cfg_path)!r}).read_text())
+with warnings.catch_warnings():
+    warnings.simplefilter('ignore')
+    build_geometry(cfg, config_dir=Path({str(cfg_dir)!r}))
+"""
+    _run_forbid_ocp_subprocess(body, cwd=ROOT, forbid_ocp=False)
 
 
 def test_read_step_subprocess_imports_clean(tmp_path: Path) -> None:

@@ -606,7 +606,10 @@ class GeomRecorder:
         meta.attrs["h"] = self.h
         meta.attrs["dt"] = self.dt
         meta.attrs["huygens_offset_cells"] = self._offset
-        meta.attrs["geometry"] = "parametric"
+        meta.attrs["geometry"] = str(self.cfg.geometry)
+        if self.geometry.provenance:
+            ggrp = meta.create_group("geometry")
+            ggrp.attrs["provenance_json"] = json.dumps(self.geometry.provenance)
         meta.attrs["S_grid"] = float(self.op_info["S_grid"]) if not self._test_source_only else 1.0
         meta.attrs["frame"] = "world"
         if self.geometry.radiators:
