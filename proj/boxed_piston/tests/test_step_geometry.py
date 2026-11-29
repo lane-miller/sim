@@ -14,6 +14,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 S3P = ROOT / "configs" / "showcase" / "s3p_c09_parametric.json"
 S4 = ROOT / "configs" / "showcase" / "s4_tilted.json"
+S5 = ROOT / "configs" / "showcase" / "s5_platform.json"
+S6 = ROOT / "configs" / "showcase" / "s6_downfire.json"
 
 _DEG37 = math.radians(37.0)
 _DEG20 = math.radians(20.0)
@@ -517,6 +519,93 @@ def test_step_parametric_equivalence_s3p_s4(tmp_path: Path) -> None:
     _assert_outline_bbox_match(rp, rs, "S4")
     _assert_world_radiator_verts_match(rp, rs, "S4")
     _assert_radiator_a_parity(fr4, fr4s, "S4")
+
+
+def _showcase_step_cfg(showcase_path: Path, step_file: str, *, solid_parts: list[str]) -> dict:
+    raw = json.loads(showcase_path.read_text(encoding="utf-8"))
+    skin_part = {"woofer": "woofer_skin", "tweeter": "tweeter_skin", "radiator": "woofer_skin"}
+    raw["geometry"] = "step"
+    raw.pop("box", None)
+    raw["radiators"] = [
+        {"name": r["name"], "part": skin_part.get(r["name"], f"{r['name']}_skin"), "motion": "axial"}
+        for r in raw.get("radiators", [])
+    ]
+    raw["parts"] = [{"step": {"file": step_file, "solid_parts": solid_parts}}]
+    if "output" not in raw:
+        raw["output"] = {"path": ""}
+    return raw
+
+
+def test_step_s5_parametric_equivalence(tmp_path: Path) -> None:
+    pytest.importorskip("OCP")
+    from boxrad.config import Config
+    from boxrad.geom.geometry import build_geometry
+    from boxrad.geom.step_geometry import from_step
+    from boxrad.validation import step_fixtures as fx
+
+    p = tmp_path / "s5.step"
+    fx.s5_named(p)
+    cfg_s = Config.from_dict(_showcase_step_cfg(S5, "s5.step", solid_parts=["speaker", "platform"]))
+    cfg_p = Config.from_json(S5.read_text())
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        g_p = build_geometry(cfg_p)
+        g_s = from_step(cfg_s, config_dir=tmp_path)
+    od = g_s.provenance["outline_deflection_m"]
+    assert np.max(np.abs(
+        np.sort(g_s.solid.vertices, axis=0) - np.sort(g_p.solid.vertices, axis=0)
+    )) <= od
+    for rp, rs in zip(g_p.radiators, g_s.radiators, strict=True):
+        ua, va = _outline_bbox(rp)
+        ub, vb = _outline_bbox(rs)
+        assert np.max(np.abs(ua - ub)) <= od
+        assert np.max(np.abs(va - vb)) <= od
+    assert g_s.solid.is_closed()
+
+
+def test_step_s6_components_and_clearance(tmp_path: Path) -> None:
+    pytest.importorskip("OCP")
+    from boxrad.config import Config
+    from boxrad.geom.geometry import build_geometry, radiator_clearance
+    from boxrad.validation import step_fixtures as fx
+
+    p = tmp_path / "s6.step"
+    fx.s6_named(p)
+    cfg_s = Config.from_dict(_showcase_step_cfg(S6, "s6.step", solid_parts=["body", "platform"]))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        g_s = build_geometry(cfg_s, config_dir=tmp_path)
+    assert g_s.provenance.get("part_count") == 2
+    rd = next(r for r in g_s.radiators if r.name == "woofer")
+    cmin, _ = radiator_clearance(g_s, rd, n=64)
+    assert abs(cmin - 0.03) <= 1e-9
+
+
+def test_step_derived_radiator_D_min_and_finalize_cells(tmp_path: Path) -> None:
+    pytest.importorskip("OCP")
+    import json
+    import warnings
+
+    from boxrad.config import Config
+    from boxrad.geom.geometry import build_geometry
+    from boxrad.geomderive import _radiator_D_min, derive_geom
+    from boxrad.post.finalize import cells_across_radiator
+    from boxrad.validation import step_fixtures as fx
+
+    step_path = tmp_path / "c09.step"
+    fx.c09_named(step_path)
+    cfg_path = tmp_path / "run.json"
+    cfg_path.write_text(json.dumps(_step_cfg("c09.step")), encoding="utf-8")
+    cfg = Config.from_file(cfg_path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        geometry = build_geometry(cfg)
+    assert geometry is not None
+    derived, _ = derive_geom(cfg, geometry)
+    expected = _radiator_D_min(cfg.geometry_spec, geometry)
+    assert derived.radiator_D_min == expected
+    cells = cells_across_radiator(cfg, derived)
+    assert cells == pytest.approx(derived.radiator_D_min / derived.h)
 
 
 def test_step_flat_radiator_outline_centroid_asymmetric(tmp_path: Path) -> None:

@@ -115,7 +115,9 @@ def prepare_geometry_plot(
     if h_override is not None:
         work = copy.deepcopy(cfg)
         work.numerics.h_override = float(h_override)
-    geometry = build_geometry(work)
+    from boxrad.geom.geometry import resolve_geometry_config_dir
+
+    geometry = build_geometry(work, config_dir=resolve_geometry_config_dir(work))
     if geometry is None:
         raise ValueError("prepare_geometry_plot requires parametric geometry")
     derived, gg, _, _ = _derive_geom_with_cfl_resolution(work, geometry)
@@ -346,7 +348,7 @@ def plot_geometry_from_config(
 ) -> plt.Figure:
     if isinstance(cfg, (str, Path)):
         path = Path(cfg)
-        cfg = Config.from_json(path.read_text(encoding="utf-8"))
+        cfg = Config.from_file(path)
         cfg_name = path.stem
     else:
         cfg_name = name if name is not None else "config"

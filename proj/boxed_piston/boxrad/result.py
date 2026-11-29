@@ -154,7 +154,8 @@ class Result:
 
     @cached_property
     def accuracy(self) -> dict[str, Any]:
-        """``/meta/accuracy`` attributes (``ppw_realized``, ``cells_across_radiator``,
+        """``/meta/accuracy`` attributes (``ppw_realized``, ``radiator_D_min_m``,
+        ``cells_across_radiator``,
         ``h`` [m], ``notes``); empty dict if the group is missing."""
         f = self._file()
         if "accuracy" not in f["meta"]:

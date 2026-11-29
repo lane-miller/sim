@@ -6,6 +6,7 @@ import copy
 import json
 import math
 from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 _PARAMETRIC_GEOMETRY_JSON_KEYS = ("parts", "radiators", "environment")
@@ -157,6 +158,7 @@ class Config:
     geometry_sections: dict[str, Any] | None = field(
         default=None, repr=False, compare=False
     )
+    source_dir: Path | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.geometry_spec is None:
@@ -168,6 +170,7 @@ class Config:
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d.pop("geometry_spec", None)
+        d.pop("source_dir", None)
         ts = d.get("numerics", {}).get("test_source")
         if ts is not None:
             d["numerics"]["test_source"] = {"position": list(ts["position"])}
@@ -188,7 +191,9 @@ class Config:
         return d
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> Config:
+    def from_dict(
+        cls, data: dict[str, Any], *, source_dir: Path | str | None = None
+    ) -> Config:
         from boxrad.geomconfig import GeometrySpec, parse_geometry
 
         box = None if data.get("box") is None else Box(**data["box"])
@@ -226,6 +231,7 @@ class Config:
             output=Output(**data.get("output", {})),
             geometry_spec=geometry_spec,
             geometry_sections=geometry_sections,
+            source_dir=Path(source_dir).resolve() if source_dir is not None else None,
         )
 
     def to_json(self, **kwargs: Any) -> str:
@@ -234,6 +240,14 @@ class Config:
     @classmethod
     def from_json(cls, text: str) -> Config:
         return cls.from_dict(json.loads(text))
+
+    @classmethod
+    def from_file(cls, path: Path | str) -> Config:
+        p = Path(path)
+        return cls.from_dict(
+            json.loads(p.read_text(encoding="utf-8")),
+            source_dir=p.parent.resolve(),
+        )
 
 
 @dataclass
@@ -275,6 +289,7 @@ class Derived:
     test_source_cell_index: tuple[int, int, int] | None = None
     cfl_safety_resolved: float = CFL_DEFAULT
     cfl_safety_source: str = "default"
+    radiator_D_min: float = float("nan")
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Derived:
@@ -293,6 +308,7 @@ class Derived:
         blob.setdefault("test_source_cell_index", None)
         blob.setdefault("cfl_safety_resolved", CFL_DEFAULT)
         blob.setdefault("cfl_safety_source", "default")
+        blob.setdefault("radiator_D_min", float("nan"))
         return cls(**blob)
 
 
@@ -716,6 +732,7 @@ def derive(cfg: Config) -> Derived:
         alias_level_db=alias_level_db,
         cfl_safety_resolved=cfl,
         cfl_safety_source=cfl_source,
+        radiator_D_min=D,
     )
 
 

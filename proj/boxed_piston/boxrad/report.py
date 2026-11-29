@@ -221,8 +221,11 @@ def geom_report(
 
     geometry: Geometry | None = None
     try:
+        from boxrad.geom.geometry import resolve_geometry_config_dir
+
         if config_dir is None and cfg_path is not None:
             config_dir = cfg_path.parent
+        config_dir = resolve_geometry_config_dir(cfg, config_dir)
         geometry = build_geometry(cfg, config_dir=config_dir)
     except (ValueError, NotImplementedError, AssertionError) as exc:
         errors.append(str(exc))
@@ -310,6 +313,8 @@ def geom_report(
             sh = spec.radiators[j].shape
             if sh is not None:
                 shape_kind = sh.kind
+            elif cfg.geometry == "step":
+                shape_kind = rd.kind
         row: dict[str, Any] = {
             "name": rd.name,
             "shape": shape_kind,
@@ -319,7 +324,9 @@ def geom_report(
             "n_hat": [float(n_hat[0]), float(n_hat[1]), float(n_hat[2])],
             "clearance_min_m": float(cmin) if np.isfinite(cmin) else None,
             "clearance_median_m": float(cmed) if np.isfinite(cmed) else None,
-            "boss_margin_m": None,
+            "boss_margin_m": (
+                float(rd.boss_margin_m) if np.isfinite(rd.boss_margin_m) else None
+            ),
         }
         if np.isfinite(cmin):
             cells = cmin / h
@@ -490,6 +497,8 @@ def format_geom_report(d: dict[str, Any]) -> str:
         lines.append(f"    S_exact: {_sigfig4(rd['S_exact_m2'])} m²  S_grid: {_sigfig4(rd['S_grid_m2'])} m²  ratio: {_sigfig4(rd['S_ratio'])}")
         nh = rd.get("n_hat") or [0, 0, 1]
         lines.append(f"    n̂: ({_sigfig4(nh[0])}, {_sigfig4(nh[1])}, {_sigfig4(nh[2])})")
+        if rd.get("boss_margin_m") is not None:
+            lines.append(f"    boss margin: {_sigfig4(rd['boss_margin_m'])} m")
         if rd.get("clearance_min_m") is not None:
             lines.append(
                 f"    clearance: min {_sigfig4(rd['clearance_min_m'])} m, "

@@ -16,6 +16,10 @@ from boxrad.geom import _ocp as ocp
 
 _PKG = Path(__file__).resolve().parents[2]
 _C09 = _PKG / "configs" / "c09_box.json"
+_SHOWCASE = _PKG / "configs" / "showcase"
+_S3P = _SHOWCASE / "s3p_c09_parametric.json"
+_S5 = _SHOWCASE / "s5_platform.json"
+_S6 = _SHOWCASE / "s6_downfire.json"
 _SKIN_MM = 0.1
 _NESTED_TRANS_MM = (10.0, 20.0, 30.0)
 _CYL_BOSS_D_M = 0.20
@@ -25,6 +29,10 @@ _BOSS_W_Z_MM = 80.0
 _BOSS_SKIN_D_MM = 50.0
 _BOSS_T_MM = 5.0
 _BOSS_EMBED_MM = 2.0
+
+
+def _load_showcase_json(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def _c09_defaults() -> dict[str, Any]:
@@ -145,26 +153,96 @@ def _box_at_center(center_m, size_m):
     return ocp.make_box(sx, sy, sz, (ox, oy, oz))
 
 
-def box_on_slab_with_skin(path: str | Path) -> None:
-    box_c = (0.0, 0.0, 0.15)
-    box_s = (0.20, 0.25, 0.30)
-    slab_c = (0.06, 0.0, -0.015)
-    slab_s = (0.40, 0.35, 0.03)
-    b = _box_at_center(box_c, box_s)
-    s = _box_at_center(slab_c, slab_s)
-    z_top = (box_c[2] + 0.5 * box_s[2]) * 1e3
-    ox = -0.5 * box_s[0] * 1e3
-    oy = -0.5 * box_s[1] * 1e3
-    skin = ocp.make_box(
-        box_s[0] * 1e3,
-        box_s[1] * 1e3,
+def _disk_skin_y_m(center_m: tuple[float, float, float], d_m: float, y_face_m: float):
+    """Thin circular skin on a +Y face (disk centered at center_m, face at y_face_m)."""
+    r_mm = 0.5 * d_m * 1e3
+    cx, _, cz = center_m
+    y0_mm = y_face_m * 1e3
+    return ocp.make_cylinder(
+        r_mm,
         _SKIN_MM,
-        (ox, oy, z_top - _SKIN_MM),
+        (cx * 1e3, y0_mm, cz * 1e3),
+        (0.0, 1.0, 0.0),
     )
+
+
+def _disk_skin_neg_z_m(center_m: tuple[float, float, float], d_m: float):
+    r_mm = 0.5 * d_m * 1e3
+    cx, _, cz = center_m
+    z0_mm = center_m[2] * 1e3
+    return ocp.make_cylinder(
+        r_mm,
+        _SKIN_MM,
+        (cx * 1e3, 0.0, z0_mm),
+        (0.0, 0.0, -1.0),
+    )
+
+
+def s5_named(path: str | Path, unit: str = "MM") -> None:
+    """STEP twin of showcase s5_platform (speaker, platform, woofer/tweeter skins)."""
+    data = _load_showcase_json(_S5)
+    parts = data["parts"]
+    rads = data["radiators"]
+    sp = tuple(float(x) for x in parts[0]["position"])
+    ss = tuple(float(x) for x in parts[0]["box"]["size"])
+    pl = tuple(float(x) for x in parts[1]["position"])
+    sl = tuple(float(x) for x in parts[1]["box"]["size"])
+    y_face = sp[1] + 0.5 * ss[1]
+    b = _box_at_center(sp, ss)
+    platform = _box_at_center(pl, sl)
+    woofer = rads[0]
+    tweeter = rads[1]
+    w_c = tuple(float(x) for x in woofer["position"])
+    t_c = tuple(float(x) for x in tweeter["position"])
+    w_d = float(woofer["circle"]["d"])
+    t_d = float(tweeter["circle"]["d"])
+    w_skin = _disk_skin_y_m(w_c, w_d, y_face)
+    t_skin = _disk_skin_y_m(t_c, t_d, y_face)
     ocp.write_named_step(
         path,
-        [("speaker", b), ("platform", s), ("woofer_skin", skin)],
-        unit="MM",
+        [
+            ("speaker", b),
+            ("platform", platform),
+            ("woofer_skin", w_skin),
+            ("tweeter_skin", t_skin),
+        ],
+        unit=unit,
+        quiet=True,
+    )
+
+
+def box_on_slab_with_skin(path: str | Path) -> None:
+    s5_named(path)
+
+
+def s6_named(path: str | Path, unit: str = "MM") -> None:
+    """STEP twin of showcase s6_downfire (body, platform, down-firing woofer_skin)."""
+    data = _load_showcase_json(_S6)
+    parts = data["parts"]
+    rad = data["radiators"][0]
+    bc = tuple(float(x) for x in parts[0]["position"])
+    cyl = parts[0]["cylinder"]
+    body_r = 0.5 * float(cyl["d"])
+    body_h = float(cyl["length"])
+    r_mm = body_r * 1e3
+    h_mm = body_h * 1e3
+    z_c_mm = bc[2] * 1e3
+    body = ocp.make_cylinder(
+        r_mm,
+        h_mm,
+        (0.0, 0.0, z_c_mm - 0.5 * h_mm),
+        (0.0, 0.0, 1.0),
+    )
+    pl = tuple(float(x) for x in parts[1]["position"])
+    sl = tuple(float(x) for x in parts[1]["box"]["size"])
+    platform = _box_at_center(pl, sl)
+    w_c = tuple(float(x) for x in rad["position"])
+    w_d = float(rad["circle"]["d"])
+    skin = _disk_skin_neg_z_m(w_c, w_d)
+    ocp.write_named_step(
+        path,
+        [("body", body), ("platform", platform), ("woofer_skin", skin)],
+        unit=unit,
         quiet=True,
     )
 
@@ -201,44 +279,31 @@ def box_sunk_5mm(path: str | Path) -> None:
 
 
 def cylinder_above_slab(path: str | Path) -> None:
-    """S6-like: cylinder body 30 mm above platform."""
-    slab_c = (0.0, 0.0, -0.0125)
-    slab_s = (0.30, 0.30, 0.025)
-    platform = _box_at_center(slab_c, slab_s)
-    r_mm = 0.5 * 0.15 * 1e3
-    h_mm = 0.20 * 1e3
-    z_c_mm = 0.13 * 1e3
-    body = ocp.make_cylinder(
-        r_mm,
-        h_mm,
-        (0.0, 0.0, z_c_mm - 0.5 * h_mm),
-        (0.0, 0.0, 1.0),
-    )
-    z_bot_mm = (0.03) * 1e3
-    skin = ocp.make_cylinder(
-        0.5 * 0.10 * 1e3,
-        _SKIN_MM,
-        (0.0, 0.0, z_bot_mm),
-        (0.0, 0.0, -1.0),
-    )
-    ocp.write_named_step(
-        path,
-        [("body", body), ("platform", platform), ("woofer_skin", skin)],
-        unit="MM",
-        quiet=True,
-    )
+    s6_named(path)
+
+
+def _s3p_box_mm():
+    data = _load_showcase_json(_S3P)
+    part = data["parts"][0]
+    size = [float(x) for x in part["box"]["size"]]
+    pos = [float(x) for x in part["position"]]
+    sx, sy, sz = (v * 1e3 for v in size)
+    cx, cy, cz = (v * 1e3 for v in pos)
+    ox, oy, oz = (cx - 0.5 * sx, cy - 0.5 * sy, cz - 0.5 * sz)
+    return sx, sy, sz, ox, oy, oz
 
 
 def _c09_enclosure_only():
-    sx, sy, sz = 0.2 * 1e3, 0.15 * 1e3, 0.25 * 1e3
-    ox, oy, oz = (-0.13 * 1e3, -0.095 * 1e3, -0.25 * 1e3)
+    sx, sy, sz, ox, oy, oz = _s3p_box_mm()
     return ocp.make_box(sx, sy, sz, (ox, oy, oz))
 
 
 def c09_named(path: str | Path, unit: str = "MM") -> None:
     """STEP twin of showcase s3p: box pose and centered radiator at the world origin."""
+    data = _load_showcase_json(_S3P)
+    rect = data["radiators"][0]["rect"]
     enc = _c09_enclosure_only()
-    rw, rh = 0.08 * 1e3, 0.06 * 1e3
+    rw, rh = float(rect["w"]) * 1e3, float(rect["h"]) * 1e3
     rad = ocp.make_box(rw, rh, _SKIN_MM, (-0.5 * rw, -0.5 * rh, 0.0))
     ocp.write_named_step(
         path,

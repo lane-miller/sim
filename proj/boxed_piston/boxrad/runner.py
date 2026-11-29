@@ -65,7 +65,7 @@ def _load_config(cfg: Config | str | Path) -> Config:
     if isinstance(cfg, Config):
         return cfg
     path = Path(cfg)
-    return Config.from_json(path.read_text(encoding="utf-8"))
+    return Config.from_file(path)
 
 
 def _resolve_out_path(cfg: Config, cfg_source: Config | str | Path, out_path: Path | None) -> Path:
@@ -99,12 +99,9 @@ def _box_origin(cfg: Config, derived: Derived) -> tuple[float, float, float]:
 
 
 def _cells_across_radiator(cfg: Config, derived: Derived) -> float:
-    rad = cfg.radiator
-    if rad.shape == "circle":
-        d = rad.dims[0]
-    else:
-        d = min(rad.dims[0], rad.dims[1])
-    return d / derived.h
+    from boxrad.post.finalize import cells_across_radiator
+
+    return cells_across_radiator(cfg, derived)
 
 
 def estimate_output_bytes(

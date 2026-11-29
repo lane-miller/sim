@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -27,18 +28,16 @@ _HUYGENS_POWER_NOTE = (
 
 
 def cells_across_radiator(cfg: Config, derived: Derived) -> float:
-    if cfg.geometry_spec is not None:
-        if test_source_active(cfg) and not cfg.geometry_spec.radiators:
-            return float("nan")
-        from boxrad.geomderive import _radiator_D_min
-
-        return _radiator_D_min(cfg.geometry_spec) / derived.h
-    rad = cfg.radiator
-    if rad.shape == "circle":
-        d = rad.dims[0]
-    else:
-        d = min(rad.dims[0], rad.dims[1])
-    return d / derived.h
+    if (
+        cfg.geometry_spec is not None
+        and test_source_active(cfg)
+        and not cfg.geometry_spec.radiators
+    ):
+        return float("nan")
+    d_min = float(derived.radiator_D_min)
+    if not math.isfinite(d_min) or derived.h <= 0.0:
+        return float("nan")
+    return d_min / derived.h
 
 
 _CONVENTIONS_PREFIX = "e^{+jωt}; z = <p>_rad/(ρc v); H = p/v [Pa/(m/s)]; "
@@ -89,6 +88,7 @@ def write_finalize_meta(
     acc.attrs["cfl_safety_resolved"] = float(derived.cfl_safety_resolved)
     acc.attrs["cfl_safety_source"] = str(derived.cfl_safety_source)
     acc.attrs["cells_across_radiator"] = float(cells_across_radiator(cfg, derived))
+    acc.attrs["radiator_D_min_m"] = float(derived.radiator_D_min)
     acc.attrs["h"] = float(derived.h)
     acc.attrs["alias_level_db"] = float(derived.alias_level_db)
     acc.attrs["notes"] = f"{_ACCURACY_NOTES} {_HUYGENS_POWER_NOTE}"

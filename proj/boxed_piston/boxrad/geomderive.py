@@ -359,7 +359,8 @@ def derive_geom(
         n_steps=0,
         ppw_realized=0.0,
         cpml_sides=CPML_SIDES_ALL,
-        geometry="parametric",
+        geometry=cfg.geometry,
+        radiator_D_min=D_min,
     )
     sigma, t0 = pulse_params(cfg, _pulse_der)
 
@@ -437,8 +438,9 @@ def derive_geom(
         n_steps=n_steps,
         ppw_realized=ppw_realized,
         cpml_sides=tuple(cpml_sides),
-        geometry="parametric",
+        geometry=cfg.geometry,
         cell_budget_exceeded=cell_budget_exceeded,
+        radiator_D_min=D_min,
         decimation_m=decimation_m,
         alias_level_db=alias_level_db,
         test_source_cell_center=test_center,

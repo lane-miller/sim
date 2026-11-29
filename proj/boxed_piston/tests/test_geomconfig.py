@@ -263,3 +263,38 @@ def test_box_environment_dry_run_not_implemented(tmp_path: Path) -> None:
     cfg = Config.from_dict(data)
     summary = run(cfg, out_path=tmp_path / "dry.h5", dry_run=True, progress=False)
     assert isinstance(summary, dict)
+
+
+@pytest.mark.parametrize(
+    ("cfg_path", "use_derive_geom"),
+    [
+        (SHOWCASE / "s3p_c09_parametric.json", True),
+        (SHOWCASE / "s1_cylinder.json", True),
+        (SHOWCASE / "s5_platform.json", True),
+        (CONFIGS / "c09_box.json", False),
+    ],
+    ids=[
+        "s3p_c09_parametric.json",
+        "s1_cylinder.json",
+        "s5_platform.json",
+        "c09_box.json",
+    ],
+)
+def test_derived_radiator_D_min_matches_shape_min(
+    cfg_path: Path, use_derive_geom: bool
+) -> None:
+    pytest.importorskip("manifold3d")
+    from boxrad.config import derive
+    from boxrad.geom.geometry import build_geometry
+    from boxrad.geomderive import _radiator_D_min, derive_geom
+
+    cfg = Config.from_json(cfg_path.read_text(encoding="utf-8"))
+    if use_derive_geom:
+        geometry = build_geometry(cfg)
+        assert geometry is not None
+        derived, _ = derive_geom(cfg, geometry)
+        expected = _radiator_D_min(cfg.geometry_spec, geometry)
+    else:
+        derived = derive(cfg)
+        expected = _radiator_D_min(cfg.geometry_spec)
+    assert derived.radiator_D_min == expected

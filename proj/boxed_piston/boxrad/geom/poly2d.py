@@ -10,6 +10,7 @@ import numpy as np
 from boxrad.geomconfig import ShapeSpec
 
 _F64 = np.float64
+DEFAULT_SHAPE_TOL_M = 1e-6
 
 
 def _arc_segments(radius: float, tol: float) -> int:
@@ -193,7 +194,7 @@ def _ring_from_shape(spec: ShapeSpec, tol: float) -> np.ndarray:
     raise ValueError(f"unknown shape {k!r}")
 
 
-def from_shape_spec(spec: ShapeSpec, tol: float = 1e-6) -> Outline:
+def from_shape_spec(spec: ShapeSpec, tol: float = DEFAULT_SHAPE_TOL_M) -> Outline:
     outer = _ring_from_shape(spec, tol)
     holes: tuple[np.ndarray, ...] = ()
     if spec.hole is not None:

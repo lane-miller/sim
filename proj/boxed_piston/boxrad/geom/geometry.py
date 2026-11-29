@@ -43,6 +43,7 @@ class RadiatorGeom:
     motion: str = "axial"
     clearance_min: float = math.inf
     clearance_median: float = math.inf
+    boss_margin_m: float = math.nan
 
 
 @dataclass
@@ -301,12 +302,23 @@ def clearance_warnings(
     return warnings
 
 
+def resolve_geometry_config_dir(
+    cfg: Config, config_dir: Path | None = None
+) -> Path | None:
+    if config_dir is not None:
+        return Path(config_dir)
+    if cfg.source_dir is not None:
+        return cfg.source_dir
+    return None
+
+
 def build_geometry(
     cfg: Config,
     tol: float = 1e-5,
     *,
     config_dir: Path | None = None,
 ) -> Geometry | None:
+    config_dir = resolve_geometry_config_dir(cfg, config_dir)
     tag = cfg.geometry
     if tag == "baffle":
         return None

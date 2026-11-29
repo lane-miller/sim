@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import warnings
 from pathlib import Path
@@ -13,12 +14,6 @@ from boxrad.config import Config, F_MAX_CAP_HZ
 from boxrad.frames import Pose, default_x_axis, orthonormal_basis
 from boxrad.geom import _ocp as ocp
 from boxrad.geom import poly2d
-from boxrad.geom.geometry import (
-    Geometry,
-    RadiatorGeom,
-    radiator_clearance,
-    seating_check,
-)
 from boxrad.geom.mesh import (
     TriMesh,
     mesh_intersection_volume,
@@ -34,6 +29,24 @@ _F64 = np.float64
 _ANGULAR_DEG = 5.0
 _CONTACT_TOL_M = 1e-6
 _PLANE_TOL = 1e-9
+
+
+def resolve_step_file_path(
+    file: str,
+    *,
+    config_dir: Path | None,
+    source_dir: Path | None = None,
+) -> Path:
+    p = Path(file)
+    if p.is_absolute():
+        return p.resolve()
+    base = config_dir if config_dir is not None else source_dir
+    if base is None:
+        raise ValueError(
+            f"relative STEP path {file!r} needs a config loaded from a file "
+            "or an explicit config_dir"
+        )
+    return (Path(base) / file).resolve()
 
 
 def h_nom_from_config(cfg: Config) -> float:
@@ -312,6 +325,10 @@ def _wire_ring_2d(
     )
 
 
+def _outline_wire_deflection_m() -> float:
+    return poly2d.DEFAULT_SHAPE_TOL_M
+
+
 def _face_outline_world(
     face,
     *,
@@ -324,7 +341,7 @@ def _face_outline_world(
     from OCP.TopAbs import TopAbs_WIRE
     from OCP.TopExp import TopExp_Explorer
 
-    defl_mm = outline_deflection_m * 1e3
+    defl_mm = _outline_wire_deflection_m() * 1e3
     outer_wire = BRepTools.OuterWire_s(face)
     outer_2d = _wire_ring_2d(outer_wire, defl_mm, origin_world, x_hat, y_hat)
     holes: list[np.ndarray] = []
@@ -341,13 +358,67 @@ def _face_outline_world(
     return Outline(outer_shifted, holes_shifted), c2d
 
 
+def _solid_face_for_boss_margin(
+    solid_mm,
+    *,
+    n_air: np.ndarray,
+    off_air: float,
+    t_skin: float,
+) -> Any:
+    from OCP.GeomAbs import GeomAbs_Plane
+
+    best = None
+    best_score = math.inf
+    for face in ocp.iterate_faces(solid_mm):
+        if ocp.face_surface_kind(face) != GeomAbs_Plane:
+            continue
+        n, off, _cen = _plane_face_data(face)
+        if abs(abs(float(np.dot(n, n_air))) - 1.0) > _PLANE_TOL:
+            continue
+        if float(np.dot(n, n_air)) < 0.0:
+            n = -n
+            off = -off
+        gap = off_air - off
+        if gap < -1e-6 or gap > t_skin + 1e-5:
+            continue
+        score = abs(gap - t_skin)
+        if score < best_score:
+            best_score = score
+            best = face
+    if best is None:
+        raise ValueError("no planar solid face for boss margin")
+    return best
+
+
+def _point_segment_dist(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+    ab = b - a
+    denom = float(np.dot(ab, ab))
+    if denom < 1e-30:
+        return float(np.linalg.norm(p - a))
+    t = float(np.dot(p - a, ab) / denom)
+    t = max(0.0, min(1.0, t))
+    q = a + t * ab
+    return float(np.linalg.norm(p - q))
+
+
+def _ring_min_dist(ring: np.ndarray, p: np.ndarray) -> float:
+    n = int(ring.shape[0])
+    if n < 2:
+        return math.inf
+    best = math.inf
+    for i in range(n):
+        d = _point_segment_dist(p, ring[i], ring[(i + 1) % n])
+        best = min(best, d)
+    return best
+
+
 def _boss_margin_m(
     outline: Outline,
     solid_face,
     pose: Pose,
     outline_deflection_m: float,
 ) -> float:
-    defl_mm = outline_deflection_m * 1e3
+    defl_mm = _outline_wire_deflection_m() * 1e3
     from OCP.BRepTools import BRepTools
 
     wire = BRepTools.OuterWire_s(solid_face)
@@ -365,8 +436,8 @@ def _boss_margin_m(
     outer = outline.outer
     best = math.inf
     for p in outer:
-        d = np.min(np.linalg.norm(solid_2d - p, axis=1))
-        best = min(best, float(d))
+        d = _ring_min_dist(solid_2d, p)
+        best = min(best, d)
     return best
 
 
@@ -380,7 +451,9 @@ def _flat_radiator(
     deflection_m: float,
     outline_deflection_m: float,
     h_nom: float,
-) -> tuple[RadiatorGeom, list[str]]:
+):
+    from boxrad.geom.geometry import RadiatorGeom
+
     skin_w = ocp.transform_shape(skin_shape_mm, R, t)
     solid_union = (
         ocp.solid_compound(solid_shapes_mm)
@@ -431,7 +504,14 @@ def _flat_radiator(
         warns.append(f"{name}: thick radiator skin (t={t_skin:g} m > 0.5 mm)")
     elif t_skin > 0.1 * h_nom:
         warns.append(f"{name}: thick radiator skin (t={t_skin:g} m > 0.1·h_nom)")
-    margin = _boss_margin_m(outline, face, pose, outline_deflection_m)
+    solid_face = _solid_face_for_boss_margin(
+        solid_union,
+        n_air=n1,
+        off_air=off1,
+        t_skin=t_skin,
+    )
+    margin = _boss_margin_m(outline, solid_face, pose, outline_deflection_m)
+    rd.boss_margin_m = margin
     if margin < 2.0 * h_nom:
         warns.append(
             f"{name}: boss margin {margin:g} m < 2·h_nom ({2*h_nom:g} m)"
@@ -445,7 +525,9 @@ def from_step(
     *,
     config_dir: Path | None = None,
     tol: float = 1e-5,
-) -> Geometry:
+):
+    from boxrad.geom.geometry import Geometry, resolve_geometry_config_dir, seating_check
+
     spec = cfg.geometry_spec
     if spec is None or spec.tag != "step":
         raise ValueError("expected step geometry_spec")
@@ -453,8 +535,14 @@ def from_step(
     if len(step_parts) != 1:
         raise ValueError("step geometry requires exactly one step part")
     step = step_parts[0]
-    base = Path(config_dir) if config_dir is not None else Path.cwd()
-    step_path = (base / step.file).resolve()
+    config_dir = resolve_geometry_config_dir(cfg, config_dir)
+    step_path = resolve_step_file_path(
+        step.file,
+        config_dir=config_dir,
+        source_dir=cfg.source_dir,
+    )
+    step_bytes = step_path.read_bytes()
+    step_sha256 = hashlib.sha256(step_bytes).hexdigest()
 
     h_nom = h_nom_from_config(cfg)
     deflection_m = step.deflection_m
@@ -546,7 +634,8 @@ def from_step(
         "builder": "step",
         "file": step.file,
         "path": str(step_path),
-        "sha256": model.sha256,
+        "sha256": step_sha256,
+        "reader_sha256": model.sha256,
         "declared_unit": model.declared_unit,
         "unit_method": model.unit_method,
         "T_cad_to_world": T.tolist(),

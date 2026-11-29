@@ -81,7 +81,7 @@ def _load_source(source: Config | str | Path | Any) -> tuple[Config, object]:
     if path.suffix.lower() in (".h5", ".hdf5"):
         res = Result(path)
         return res.config, res.derived
-    return Config.from_json(path.read_text(encoding="utf-8")), None
+    return Config.from_file(path), None
 
 
 def _face_indices(grid: Grid) -> tuple[int, int, int, int]:
