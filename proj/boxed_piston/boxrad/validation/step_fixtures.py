@@ -346,6 +346,60 @@ def c09_circle_skin(path: str | Path, unit: str = "MM") -> None:
     )
 
 
+_DOME_A_MM = 25.0
+_DOME_SKIN_MM = _SKIN_MM
+
+
+def _spherical_cap_mm(a_mm: float, hd_mm: float):
+    """Spherical cap on z >= 0, rim radius ``a_mm`` and height ``hd_mm`` (mm)."""
+    r = (a_mm * a_mm + hd_mm * hd_mm) / (2.0 * hd_mm)
+    cz = hd_mm - r
+    sph = ocp.make_sphere(r, (0.0, 0.0, cz))
+    return ocp.clip_z_ge(sph, 0.0)
+
+
+def _dome_shell_mm(a_mm: float, hd_mm: float, *, thick_mm: float = _DOME_SKIN_MM):
+    r = (a_mm * a_mm + hd_mm * hd_mm) / (2.0 * hd_mm)
+    cz = hd_mm - r
+    outer = ocp.clip_z_ge(ocp.make_sphere(r + thick_mm, (0.0, 0.0, cz)), 0.0)
+    inner = ocp.clip_z_ge(ocp.make_sphere(r, (0.0, 0.0, cz)), 0.0)
+    return ocp.cut(outer, inner)
+
+
+def c09_dome(path: str | Path, unit: str = "MM", *, hd_mm: float = 10.0) -> None:
+    """c09 box with a centered spherical-cap dome (a = 25 mm) and matching shell skin."""
+    enc = _c09_enclosure_only()
+    cap = _spherical_cap_mm(_DOME_A_MM, hd_mm)
+    speaker = ocp.unify_same_domain(ocp.fuse(enc, cap))
+    skin = _dome_shell_mm(_DOME_A_MM, hd_mm)
+    ocp.write_named_step(
+        path,
+        [("speaker", speaker), ("dome_skin", skin)],
+        unit=unit,
+        quiet=True,
+    )
+
+
+def c09_dome_shallow(path: str | Path, unit: str = "MM") -> None:
+    c09_dome(path, unit=unit, hd_mm=5.0)
+
+
+def c09_dome_partial_skin(path: str | Path, unit: str = "MM") -> None:
+    """Dome with a skin covering only part of the radiating spherical face."""
+    enc = _c09_enclosure_only()
+    cap = _spherical_cap_mm(_DOME_A_MM, 10.0)
+    speaker = ocp.unify_same_domain(ocp.fuse(enc, cap))
+    skin = _dome_shell_mm(_DOME_A_MM, 10.0)
+    half_space = ocp.make_box(1.0e5, 1.0e5, 1.0e5, (0.0, -5.0e4, -1.0e4))
+    skin = ocp.common(skin, half_space)
+    ocp.write_named_step(
+        path,
+        [("speaker", speaker), ("dome_skin", skin)],
+        unit=unit,
+        quiet=True,
+    )
+
+
 def _cyl_boss_body_and_skin(*, skin_d_mm: float, skin_offset_mm: float, skin_thick_mm: float):
     r_mm = 0.5 * _CYL_BOSS_D_M * 1e3
     h_mm = _CYL_BOSS_L_M * 1e3

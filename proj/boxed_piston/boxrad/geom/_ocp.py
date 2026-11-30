@@ -561,6 +561,35 @@ def fuse(a, b):
     return BRepAlgoAPI_Fuse(a, b).Shape()
 
 
+def cut(a, b):
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+
+    return BRepAlgoAPI_Cut(a, b).Shape()
+
+
+def common(a, b):
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
+
+    return BRepAlgoAPI_Common(a, b).Shape()
+
+
+def make_sphere(
+    r: float,
+    center: tuple[float, float, float] = (0.0, 0.0, 0.0),
+):
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeSphere
+    from OCP.gp import gp_Pnt
+
+    cx, cy, cz = center
+    return BRepPrimAPI_MakeSphere(gp_Pnt(float(cx), float(cy), float(cz)), float(r)).Shape()
+
+
+def clip_z_ge(shape, z0: float, *, extent: float = 1e5):
+    """Keep the portion of ``shape`` with z >= ``z0`` (mm)."""
+    slab = make_box(extent, extent, extent, (-0.5 * extent, -0.5 * extent, float(z0)))
+    return common(shape, slab)
+
+
 def unify_same_domain(shape):
     from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
 

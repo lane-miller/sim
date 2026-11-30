@@ -1,4 +1,4 @@
-"""STEP geometry builder: placement, solids, flat radiators."""
+"""STEP geometry builder: placement, solids, flat and mesh3d radiators."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from boxrad.geom.mesh import (
 )
 from boxrad.geom.poly2d import Outline
 from boxrad.geom.step_io import read_step
-from boxrad.geomconfig import GeometrySpec, StepPartSpec
+from boxrad.geomconfig import GeometrySpec, RadiatorSpec, StepPartSpec
 
 _F64 = np.float64
 _ANGULAR_DEG = 5.0
@@ -146,7 +146,7 @@ def _plane_face_data(face) -> tuple[np.ndarray, float, np.ndarray]:
 
     surf = BRepAdaptor_Surface(face)
     if surf.GetType() != GeomAbs_Plane:
-        raise NotImplementedError("non-planar contact faces require step 11b2")
+        raise ValueError("face is not planar")
     plane = surf.Plane()
     loc = plane.Location()
     n = plane.Axis().Direction()
@@ -189,26 +189,45 @@ def _face_wire_distances_m(
     ]
 
 
+def _mesh_face_nodes(shape_mm, *, deflection_m: float) -> tuple[list[Any], dict[int, list[tuple[float, float, float]]]]:
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.TopLoc import TopLoc_Location
+
+    defl_mm = min(deflection_m, 1e-5) * 1e3
+    ang = math.radians(_ANGULAR_DEG)
+    BRepMesh_IncrementalMesh(shape_mm, defl_mm, False, ang, True)
+    faces = list(ocp.iterate_faces(shape_mm))
+    nodes_by_face: dict[int, list[tuple[float, float, float]]] = {}
+    for fid, face in enumerate(faces):
+        loc = TopLoc_Location()
+        tri = BRep_Tool.Triangulation_s(face, loc)
+        if tri is None:
+            continue
+        trsf = loc.Transformation()
+        pts: list[tuple[float, float, float]] = []
+        for i in range(1, tri.NbNodes() + 1):
+            pnt = tri.Node(i)
+            if not loc.IsIdentity():
+                pnt = pnt.Transformed(trsf)
+            pts.append((float(pnt.X()), float(pnt.Y()), float(pnt.Z())))
+        if pts:
+            nodes_by_face[fid] = pts
+    return faces, nodes_by_face
+
+
 def _node_distances_by_face(
     shape_mm,
     solid_mm,
     *,
     deflection_m: float,
 ) -> tuple[list[Any], dict[int, list[float]]]:
-    defl_mm = min(deflection_m, 1e-5) * 1e3
-    ang = math.radians(_ANGULAR_DEG)
-    V_mm, _F, face_id = ocp.tessellate(shape_mm, defl_mm, ang)
-    faces = list(ocp.iterate_faces(shape_mm))
+    faces, nodes_by_face = _mesh_face_nodes(shape_mm, deflection_m=deflection_m)
     by_face: dict[int, list[float]] = {}
-    for i, fid in enumerate(face_id):
-        fid = int(fid)
-        if fid >= len(faces):
-            continue
-        d = ocp.distance_point_shape(
-            solid_mm,
-            (float(V_mm[i, 0]), float(V_mm[i, 1]), float(V_mm[i, 2])),
-        )
-        by_face.setdefault(fid, []).append(d)
+    for fid, pts in nodes_by_face.items():
+        by_face[fid] = [
+            ocp.distance_point_shape(solid_mm, p) for p in pts
+        ]
     return faces, by_face
 
 
@@ -441,6 +460,403 @@ def _boss_margin_m(
     return best
 
 
+def _skin_contact_faces(
+    skin_w,
+    solid_union,
+    *,
+    deflection_m: float,
+    part: str,
+) -> tuple[list[tuple[int, Any]], float]:
+    faces, by_face = _node_distances_by_face(
+        skin_w, solid_union, deflection_m=deflection_m
+    )
+    contact: list[tuple[int, Any]] = []
+    t_skin = 0.0
+    for fid, face in enumerate(faces):
+        ds = by_face.get(fid, [])
+        if ds and all(d <= _CONTACT_TOL_M for d in ds):
+            contact.append((fid, face))
+            t_skin = max(t_skin, max(ds))
+    if not contact:
+        raise ValueError(f"radiator part {part!r} does not touch any solid part")
+    V_mm = ocp.tessellate(skin_w, deflection_m * 1e3, math.radians(_ANGULAR_DEG))[0]
+    for p in V_mm:
+        d = ocp.distance_point_shape(
+            solid_union,
+            (float(p[0]), float(p[1]), float(p[2])),
+        )
+        t_skin = max(t_skin, d)
+    return contact, t_skin
+
+
+def _max_skin_thickness_m(
+    skin_w,
+    solid_union,
+    *,
+    deflection_m: float,
+) -> float:
+    V_mm = ocp.tessellate(
+        skin_w, deflection_m * 1e3, math.radians(_ANGULAR_DEG)
+    )[0]
+    t_skin = 0.0
+    for p in V_mm:
+        d = ocp.distance_point_shape(
+            solid_union,
+            (float(p[0]), float(p[1]), float(p[2])),
+        )
+        t_skin = max(t_skin, d)
+    return t_skin
+
+
+def _contact_is_flat(contact: list[tuple[int, Any]]) -> bool:
+    from OCP.GeomAbs import GeomAbs_Plane
+
+    if not contact:
+        return False
+    planar: list[Any] = []
+    for _, face in contact:
+        if ocp.face_surface_kind(face) != GeomAbs_Plane:
+            return False
+        planar.append(face)
+    n0, o0, _ = _plane_face_data(planar[0])
+    for face in planar[1:]:
+        n, o, _ = _plane_face_data(face)
+        if abs(abs(float(np.dot(n, n0))) - 1.0) > _PLANE_TOL:
+            return False
+        if abs(o - o0) > 1e-9:
+            return False
+    return True
+
+
+def _solid_radiating_faces(
+    solid_w,
+    skin_w,
+    *,
+    deflection_m: float,
+) -> list[int]:
+    faces, nodes_by_face = _mesh_face_nodes(solid_w, deflection_m=deflection_m)
+    by_face: dict[int, list[float]] = {}
+    for fid, pts in nodes_by_face.items():
+        by_face[fid] = [ocp.distance_point_shape(skin_w, p) for p in pts]
+    from OCP.GeomAbs import GeomAbs_Plane
+
+    radiating: list[int] = []
+    faces = list(ocp.iterate_faces(solid_w))
+    for fid, ds in by_face.items():
+        if not ds:
+            continue
+        touching = [d for d in ds if d <= _CONTACT_TOL_M]
+        if not touching:
+            continue
+        if len(touching) != len(ds):
+            face = faces[fid] if fid < len(faces) else None
+            is_plane = (
+                face is not None
+                and ocp.face_surface_kind(face) == GeomAbs_Plane
+            )
+            if is_plane:
+                continue
+            raise ValueError(
+                "split the face along the radiator rim in CAD"
+            )
+        radiating.append(fid)
+    if not radiating:
+        raise ValueError("radiator skin does not coincide with any solid face")
+    nonplanar: list[int] = []
+    for fid in radiating:
+        if fid >= len(faces):
+            continue
+        if ocp.face_surface_kind(faces[fid]) != GeomAbs_Plane:
+            nonplanar.append(fid)
+    return nonplanar if nonplanar else radiating
+
+
+def _triangles_from_solid_faces(
+    solid_w,
+    face_ids: list[int],
+    *,
+    deflection_m: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    defl_mm = deflection_m * 1e3
+    ang = math.radians(_ANGULAR_DEG)
+    V_mm, F, tri_face_id = ocp.tessellate(solid_w, defl_mm, ang)
+    radiating = set(int(x) for x in face_ids)
+    mask = np.array([int(fid) in radiating for fid in tri_face_id], dtype=bool)
+    if not np.any(mask):
+        raise ValueError("no tessellation triangles on radiating solid faces")
+    F_use = np.asarray(F[mask], dtype=np.int64)
+    used = np.unique(F_use.reshape(-1))
+    remap = np.full(int(used.max()) + 1, -1, dtype=np.int64)
+    remap[used] = np.arange(used.shape[0], dtype=np.int64)
+    V_use = np.asarray(V_mm[used], dtype=_F64) * 1e-3
+    F_rem = remap[F_use]
+    return V_use, F_rem
+
+
+def _fit_plane(points: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    pts = np.asarray(points, dtype=_F64)
+    if pts.shape[0] < 3:
+        raise ValueError("rim fit requires at least 3 points")
+    origin = pts.mean(axis=0)
+    X = pts - origin
+    _, _, vh = np.linalg.svd(X, full_matrices=False)
+    normal = vh[-1]
+    n_len = float(np.linalg.norm(normal))
+    if n_len < 1e-30:
+        raise ValueError("rim plane fit failed")
+    normal /= n_len
+    residuals = np.abs(X @ normal)
+    return normal, origin, residuals
+
+
+def _projected_area(
+    vertices: np.ndarray,
+    triangles: np.ndarray,
+    axis: np.ndarray,
+) -> float:
+    e = np.asarray(axis, dtype=_F64).reshape(3)
+    e = e / max(float(np.linalg.norm(e)), 1e-30)
+    total = 0.0
+    for i0, i1, i2 in triangles:
+        v0 = vertices[i0]
+        v1 = vertices[i1]
+        v2 = vertices[i2]
+        a = v1 - v0
+        b = v2 - v0
+        n = np.cross(a, b)
+        n_len = float(np.linalg.norm(n))
+        if n_len <= 0.0:
+            continue
+        area = 0.5 * n_len
+        n_hat = n / n_len
+        total += area * float(np.dot(n_hat, e))
+    return total
+
+
+def _rim_wire_from_skin(
+    skin_w,
+    solid_union,
+    *,
+    deflection_m: float,
+    outline_deflection_m: float,
+) -> np.ndarray:
+    from OCP.BRepTools import BRepTools
+
+    faces, by_face = _node_distances_by_face(
+        skin_w, solid_union, deflection_m=deflection_m
+    )
+    best_face = None
+    best_area = -1.0
+    for fid, face in enumerate(faces):
+        ds = by_face.get(fid, [])
+        if not ds or not all(d <= _CONTACT_TOL_M for d in ds):
+            continue
+        area = _face_area_m2(face)
+        if area > best_area:
+            best_area = area
+            best_face = face
+    if best_face is None:
+        raise ValueError("could not find skin contact face for rim wire")
+    defl_mm = outline_deflection_m * 1e3
+    wire = BRepTools.OuterWire_s(best_face)
+    pts_mm = ocp.discretize_wire_points(wire, defl_mm)
+    rim = _dedupe_ring(np.array(pts_mm, dtype=_F64) * 1e-3)
+    if rim.shape[0] < 3:
+        raise ValueError("rim wire discretization failed")
+    return rim
+
+
+def _mesh3d_radiator(
+    *,
+    name: str,
+    skin_shape_mm,
+    solid_shapes_mm: list,
+    radiator_spec: RadiatorSpec,
+    R: np.ndarray,
+    t: np.ndarray,
+    deflection_m: float,
+    outline_deflection_m: float,
+    h_nom: float,
+):
+    from boxrad.geom.geometry import RadiatorGeom
+
+    skin_w = ocp.transform_shape(skin_shape_mm, R, t)
+    solid_union = (
+        ocp.solid_compound(solid_shapes_mm)
+        if len(solid_shapes_mm) > 1
+        else solid_shapes_mm[0]
+    )
+    solid_w = solid_union
+    t_skin = _max_skin_thickness_m(
+        skin_w, solid_union, deflection_m=deflection_m
+    )
+    rad_face_ids = _solid_radiating_faces(
+        solid_w, skin_w, deflection_m=deflection_m
+    )
+    verts, tris = _triangles_from_solid_faces(
+        solid_w, rad_face_ids, deflection_m=deflection_m
+    )
+    rim_full = _rim_wire_from_skin(
+        skin_w,
+        solid_union,
+        deflection_m=deflection_m,
+        outline_deflection_m=outline_deflection_m,
+    )
+    if radiator_spec.axis is not None:
+        e_probe = np.asarray(radiator_spec.axis, dtype=_F64).reshape(3)
+        e_probe /= max(float(np.linalg.norm(e_probe)), 1e-30)
+    else:
+        e_probe, rim_center, _ = _fit_plane(rim_full)
+        n_rim = e_probe
+    proj = rim_full @ e_probe
+    z_rim = float(np.min(proj))
+    rim_span = float(np.max(np.ptp(rim_full, axis=0)))
+    band = max(5.0 * outline_deflection_m, 1e-6 * max(rim_span, 1.0))
+    rim_mask = np.abs(proj - z_rim) <= band
+    if not np.any(rim_mask):
+        rim_3d = rim_full
+    else:
+        rim_3d = rim_full[rim_mask]
+    size = float(np.max(np.ptp(rim_3d, axis=0)))
+    size = max(size, 1e-9)
+    n_rim, _, res = _fit_plane(rim_3d)
+    rim_center = z_rim * e_probe
+    if float(np.max(res)) > 1e-6 * size:
+        if radiator_spec.axis is None:
+            raise ValueError(
+                f"{name}: radiator rim is not planar; set radiator.axis explicitly"
+            )
+    skin_centroid = np.mean(
+        ocp.tessellate(skin_w, deflection_m * 1e3, math.radians(_ANGULAR_DEG))[0],
+        axis=0,
+    ) * 1e-3
+    if np.dot(skin_centroid - rim_center, n_rim) <= 0.0:
+        n_rim = -n_rim
+    if radiator_spec.axis is not None:
+        e_hat = np.asarray(radiator_spec.axis, dtype=_F64).reshape(3)
+        e_len = float(np.linalg.norm(e_hat))
+        if e_len < 1e-30:
+            raise ValueError(f"{name}: radiator.axis must be non-zero")
+        e_hat /= e_len
+        if float(np.dot(e_hat, n_rim)) < 0.0:
+            e_hat = -e_hat
+    else:
+        e_hat = n_rim.copy()
+    v_proj = verts @ e_hat
+    depth = float(np.max(v_proj) - z_rim)
+    x_ref = default_x_axis(e_hat)
+    x_hat = orthonormal_basis(e_hat, x_ref)[:, 0]
+    y_hat = np.cross(e_hat, x_hat)
+    ring_local = np.column_stack(
+        (
+            (rim_3d - rim_center) @ x_hat,
+            (rim_3d - rim_center) @ y_hat,
+        )
+    )
+    ring_local = _dedupe_ring(ring_local)
+    radii = np.linalg.norm(ring_local, axis=1)
+    r_mean = float(np.mean(radii))
+    r_err = float(np.max(np.abs(radii - r_mean)))
+    if r_mean > 0.0 and r_err <= max(5.0 * outline_deflection_m, 1e-6 * size):
+        perim = 2.0 * math.pi * r_mean
+        n_ring = max(12, int(math.ceil(perim / outline_deflection_m)))
+        th = np.linspace(0.0, 2.0 * math.pi, n_ring, endpoint=False, dtype=_F64)
+        ring_2d = np.column_stack((r_mean * np.cos(th), r_mean * np.sin(th)))
+    else:
+        ring_2d = ring_local
+    outline = Outline(ring_2d, ())
+    pose = Pose.make(rim_center, e_hat, x_ref)
+    area = _projected_area(verts, tris, e_hat)
+    if outline.area > 0.0 and area > 0.0:
+        scale = math.sqrt(area / outline.area)
+        ring_2d = ring_2d * scale
+        outline = Outline(ring_2d, ())
+    rd = RadiatorGeom(
+        name=name,
+        pose=pose,
+        kind="mesh3d",
+        outline=outline,
+        vertices_world=verts,
+        triangles=tris,
+        area=area,
+        depth_m=depth,
+        boss_margin_m=math.nan,
+        motion=radiator_spec.motion,
+    )
+    warns: list[str] = []
+    if t_skin > 0.5e-3:
+        warns.append(f"{name}: thick radiator skin (t={t_skin:g} m > 0.5 mm)")
+    elif t_skin > 0.1 * h_nom:
+        warns.append(f"{name}: thick radiator skin (t={t_skin:g} m > 0.1·h_nom)")
+    if depth < 3.0 * h_nom:
+        warns.append(
+            f"{name}: radiator depth {depth:g} m < 3·h_nom ({3 * h_nom:g} m)"
+        )
+    return rd, warns
+
+
+def _has_nonplanar_skin_contact(
+    skin_w,
+    solid_union,
+    *,
+    deflection_m: float,
+) -> bool:
+    from OCP.GeomAbs import GeomAbs_Plane
+
+    faces, by_face = _node_distances_by_face(
+        skin_w, solid_union, deflection_m=deflection_m
+    )
+    for fid, face in enumerate(faces):
+        ds = by_face.get(fid, [])
+        if not ds or not all(d <= _CONTACT_TOL_M for d in ds):
+            continue
+        if ocp.face_surface_kind(face) != GeomAbs_Plane:
+            return True
+    return False
+
+
+def _build_step_radiator(
+    *,
+    name: str,
+    skin_shape_mm,
+    solid_shapes_mm: list,
+    radiator_spec: RadiatorSpec,
+    R: np.ndarray,
+    t: np.ndarray,
+    deflection_m: float,
+    outline_deflection_m: float,
+    h_nom: float,
+):
+    skin_w = ocp.transform_shape(skin_shape_mm, R, t)
+    solid_union = (
+        ocp.solid_compound(solid_shapes_mm)
+        if len(solid_shapes_mm) > 1
+        else solid_shapes_mm[0]
+    )
+    if _has_nonplanar_skin_contact(skin_w, solid_union, deflection_m=deflection_m):
+        return _mesh3d_radiator(
+            name=name,
+            skin_shape_mm=skin_shape_mm,
+            solid_shapes_mm=solid_shapes_mm,
+            radiator_spec=radiator_spec,
+            R=R,
+            t=t,
+            deflection_m=deflection_m,
+            outline_deflection_m=outline_deflection_m,
+            h_nom=h_nom,
+        )
+    return _flat_radiator(
+        name=name,
+        skin_shape_mm=skin_shape_mm,
+        solid_shapes_mm=solid_shapes_mm,
+        R=R,
+        t=t,
+        deflection_m=deflection_m,
+        outline_deflection_m=outline_deflection_m,
+        h_nom=h_nom,
+    )
+
+
 def _flat_radiator(
     *,
     name: str,
@@ -617,10 +1033,11 @@ def from_step(
     for rd in spec.radiators:
         assert rd.part is not None
         sp = model.part(rd.part)
-        rd_geom, rd_warns = _flat_radiator(
+        rd_geom, rd_warns = _build_step_radiator(
             name=rd.name,
             skin_shape_mm=sp.shape,
             solid_shapes_mm=solids_for_contact,
+            radiator_spec=rd,
             R=R,
             t=t,
             deflection_m=deflection_m,

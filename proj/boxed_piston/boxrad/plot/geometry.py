@@ -79,9 +79,14 @@ def triangle_plane_segments(
 def _default_slice_point(cfg: Config, geometry: Geometry, derived) -> tuple[float, float, float]:
     if geometry.radiators:
         rd = geometry.radiators[0]
-        c = rd.pose.to_world(
-            np.array([rd.outline.centroid[0], rd.outline.centroid[1], 0.0], dtype=_F64)
-        )
+        if rd.kind == "mesh3d":
+            c = np.asarray(rd.pose.position, dtype=_F64)
+        elif rd.outline is not None:
+            c = rd.pose.to_world(
+                np.array([rd.outline.centroid[0], rd.outline.centroid[1], 0.0], dtype=_F64)
+            )
+        else:
+            c = np.asarray(rd.pose.position, dtype=_F64)
         return float(c[0]), float(c[1]), float(c[2])
     if test_source_active(cfg) and cfg.numerics.test_source is not None:
         p = cfg.numerics.test_source.position
@@ -441,6 +446,22 @@ def plot_geometry_from_config(
         colors[floor_show] = (1.0, 0.0, 0.0)
         colors[rad_show] = (0.0, 0.0, 1.0)
     ax3d.scatter(pts[:, 0] * 1e3, pts[:, 1] * 1e3, pts[:, 2] * 1e3, c=colors, s=1, linewidths=0)
+    if geometry.radiators and geometry.radiators[0].kind == "mesh3d":
+        from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
+        rd0 = geometry.radiators[0]
+        rv = rd0.vertices_world
+        rt = rd0.triangles
+        if rt.shape[0] > 0:
+            rad_tris = rv[rt]
+            coll = Poly3DCollection(
+                rad_tris,
+                alpha=0.35,
+                facecolor="dodgerblue",
+                edgecolor="navy",
+                linewidths=0.2,
+            )
+            ax3d.add_collection3d(coll)
     ax3d.set_xlabel("x (mm)")
     ax3d.set_ylabel("z (mm)")
     ax3d.set_zlabel("y (mm)")

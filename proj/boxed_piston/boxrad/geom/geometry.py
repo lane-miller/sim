@@ -35,7 +35,7 @@ _PRECISION_METHOD = "to_mesh64"
 class RadiatorGeom:
     name: str
     pose: Pose
-    kind: Literal["flat"] = "flat"
+    kind: Literal["flat", "mesh3d"] = "flat"
     outline: Any = None
     vertices_world: np.ndarray = field(default_factory=lambda: np.zeros((0, 3)))
     triangles: np.ndarray = field(default_factory=lambda: np.zeros((0, 3), dtype=np.int64))
@@ -44,6 +44,7 @@ class RadiatorGeom:
     clearance_min: float = math.inf
     clearance_median: float = math.inf
     boss_margin_m: float = math.nan
+    depth_m: float = 0.0
 
 
 @dataclass
@@ -174,6 +175,41 @@ def from_parametric(cfg: Config, *, tol: float = 1e-5) -> Geometry:
     )
 
 
+def seating_check_mesh3d(
+    geometry: Geometry,
+    radiator: RadiatorGeom,
+    *,
+    eps: float,
+) -> None:
+    verts = np.asarray(radiator.vertices_world, dtype=_F64)
+    tris = np.asarray(radiator.triangles, dtype=np.int64)
+    if tris.shape[0] == 0:
+        raise ValueError(f"radiator {radiator.name!r} has no radiating triangles")
+    n_hat = radiator.pose.R[:, 2]
+    n_hat = n_hat / np.linalg.norm(n_hat)
+    fails = 0
+    first_fail = None
+    for tri in tris:
+        c = np.mean(verts[tri], axis=0)
+        if any(
+            abs(float(c["xyz".index(pl.axis)]) - float(pl.offset)) <= 1e-9
+            for pl in (geometry.planes or ())
+        ):
+            continue
+        pin = geometry.inside(c - eps * n_hat)
+        pout = geometry.inside(c + eps * n_hat)
+        if not pin or pout:
+            fails += 1
+            if first_fail is None:
+                first_fail = c
+    if fails:
+        raise ValueError(
+            f"radiator {radiator.name!r} must sit on the solid surface; "
+            f"seating check failed ({fails} triangle centroids, "
+            f"first at {first_fail.tolist()})"
+        )
+
+
 def seating_check(
     geometry: Geometry,
     radiator: RadiatorGeom,
@@ -181,6 +217,11 @@ def seating_check(
     eps: float = 1e-4,
     n: int = 200,
 ) -> None:
+    if radiator.kind == "mesh3d":
+        seating_check_mesh3d(geometry, radiator, eps=eps)
+        return
+    if radiator.outline is None:
+        raise ValueError(f"radiator {radiator.name!r} missing outline")
     ring = radiator.outline.outer
     n_ring = min(ring.shape[0], max(n // 4, 8))
     idx = np.linspace(0, ring.shape[0] - 1, n_ring, dtype=int)
@@ -219,6 +260,18 @@ def seating_check(
 
 
 def _radiator_sample_points(radiator: RadiatorGeom, *, n: int = 64) -> np.ndarray:
+    if radiator.kind == "mesh3d":
+        verts = np.asarray(radiator.vertices_world, dtype=_F64)
+        tris = np.asarray(radiator.triangles, dtype=np.int64)
+        if tris.shape[0] == 0:
+            return np.zeros((0, 2), dtype=_F64)
+        cents_w = np.mean(verts[tris], axis=1)
+        t = radiator.pose.position
+        local = (cents_w - t) @ radiator.pose.R
+        if local.shape[0] <= n:
+            return local[:, :2].astype(_F64)
+        idx = np.linspace(0, local.shape[0] - 1, n, dtype=int)
+        return local[idx, :2].astype(_F64)
     ring = radiator.outline.outer
     n_ring = min(ring.shape[0], max(n // 4, 8))
     idx = np.linspace(0, ring.shape[0] - 1, n_ring, dtype=int)
@@ -332,8 +385,15 @@ def build_geometry(
         geom = from_step(cfg, config_dir=config_dir, tol=tol)
     else:
         raise ValueError(f"unsupported geometry {tag!r}")
+    h_nom: float | None = None
+    if geom.provenance.get("builder") == "step":
+        h_nom = float(geom.provenance.get("h_nominal_m", 0.0) or 0.0)
     for rd in geom.radiators:
-        seating_check(geom, rd)
+        if rd.kind == "mesh3d":
+            eps = (h_nom if h_nom and h_nom > 0 else 1e-4) / 20.0
+            seating_check(geom, rd, eps=eps)
+        else:
+            seating_check(geom, rd)
     return geom
 
 

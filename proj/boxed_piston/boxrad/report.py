@@ -328,6 +328,9 @@ def geom_report(
                 float(rd.boss_margin_m) if np.isfinite(rd.boss_margin_m) else None
             ),
         }
+        if rd.kind == "mesh3d":
+            row["depth_m"] = float(rd.depth_m)
+            row["boss_margin_m"] = None
         if np.isfinite(cmin):
             cells = cmin / h
             if cells < 5.0 - 1e-9:

@@ -637,3 +637,256 @@ def test_step_flat_radiator_outline_centroid_asymmetric(tmp_path: Path) -> None:
         pose_diff = float(np.max(np.abs(rd.pose.position - expected)))
         print(f"{fname} pose vs analytic centroid max diff (m):", pose_diff)
         assert pose_diff <= 1e-12
+
+
+def _dome_step_cfg(step_file: str, **extra) -> dict:
+    return _step_cfg(
+        step_file,
+        radiators=extra.get(
+            "radiators",
+            [
+                {
+                    "name": "woofer",
+                    "part": "dome_skin",
+                    "motion": "axial",
+                    "axis": [0, 0, 1],
+                }
+            ],
+        ),
+        **{k: v for k, v in extra.items() if k != "radiators"},
+    )
+
+
+def _fractions_for_dome(tmp_path: Path, h_mm: float):
+    from boxrad.config import Config
+    from boxrad.cutcell import compute_fractions
+    from boxrad.geom.geometry import build_geometry
+    from boxrad.geomderive import cut_grid, derive_geom
+    from boxrad.validation import step_fixtures as fx
+
+    p = tmp_path / "c09_dome.step"
+    fx.c09_dome(p)
+    cfg = Config.from_dict(_dome_step_cfg("c09_dome.step"))
+    cfg.numerics.h_override = h_mm * 1e-3
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        geom = build_geometry(cfg, config_dir=tmp_path)
+    derived, gg = derive_geom(cfg, geom)
+    fr = compute_fractions(geom, cut_grid(gg))
+    return cfg, geom, derived, fr
+
+
+def test_mesh3d_c09_dome_geometry(tmp_path: Path) -> None:
+    pytest.importorskip("OCP")
+    from boxrad.config import Config
+    from boxrad.geom.geometry import build_geometry
+    from boxrad.validation import step_fixtures as fx
+
+    hd = 0.01
+    p = tmp_path / "c09_dome.step"
+    fx.c09_dome(p)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        g = build_geometry(
+            Config.from_dict(_dome_step_cfg("c09_dome.step")),
+            config_dir=tmp_path,
+        )
+    rd = g.radiators[0]
+    assert rd.kind == "mesh3d"
+    assert np.allclose(rd.pose.R[:, 2], [0, 0, 1], atol=1e-12, rtol=0.0)
+    assert np.allclose(rd.pose.position, [0, 0, 0], atol=1e-12, rtol=0.0)
+    defl = float(g.provenance["deflection_m"])
+    assert abs(rd.depth_m - hd) <= defl
+    print("depth_m:", rd.depth_m, "deflection:", defl)
+
+
+def _weld_vertices(verts: np.ndarray, tris: np.ndarray, *, decimals: int = 11):
+    """Merge coincident mesh vertices so boundary loops are well-formed."""
+    keys: dict[tuple[float, ...], int] = {}
+    remap = np.empty(verts.shape[0], dtype=np.int64)
+    unique: list[np.ndarray] = []
+    for i, p in enumerate(verts):
+        key = tuple(np.round(p, decimals))
+        if key not in keys:
+            keys[key] = len(unique)
+            unique.append(p)
+        remap[i] = keys[key]
+    return np.asarray(unique, dtype=np.float64), remap[tris]
+
+
+def _in_plane_radii(
+    points: np.ndarray, center: np.ndarray, e_hat: np.ndarray
+) -> np.ndarray:
+    d = points - center
+    d -= (d @ e_hat)[:, np.newaxis] * e_hat
+    return np.linalg.norm(d, axis=1)
+
+
+def _ordered_rim_vertices(
+    verts: np.ndarray,
+    tris: np.ndarray,
+    *,
+    center: np.ndarray,
+    e_hat: np.ndarray,
+    a: float,
+    deflection_m: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Tessellated circular-rim boundary vertices in edge order; returns (ring, theta_i)."""
+    verts, tris = _weld_vertices(verts, tris)
+    radii_all = _in_plane_radii(verts, center, e_hat)
+    rtol = max(5.0 * deflection_m, 1e-9)
+    on_circle = (radii_all >= a - rtol) & (radii_all <= a + rtol)
+    edge_count: dict[tuple[int, int], int] = {}
+    for tri in tris:
+        for e in range(3):
+            i, j = int(tri[e]), int(tri[(e + 1) % 3])
+            key = (i, j) if i < j else (j, i)
+            edge_count[key] = edge_count.get(key, 0) + 1
+    rim_edges = [
+        k for k, c in edge_count.items() if c == 1 and on_circle[k[0]] and on_circle[k[1]]
+    ]
+    assert len(rim_edges) >= 3, f"expected rim edges on r=a, got {len(rim_edges)}"
+    from collections import defaultdict
+
+    adj: dict[int, list[int]] = defaultdict(list)
+    for i, j in rim_edges:
+        adj[i].append(j)
+        adj[j].append(i)
+    i0, j0 = rim_edges[0]
+    order = [i0, j0]
+    prev, cur, closed = i0, j0, False
+    for _ in range(len(rim_edges) + 2):
+        nbrs = [n for n in adj[cur] if n != prev]
+        if not nbrs:
+            break
+        nxt = nbrs[0]
+        if nxt == order[0]:
+            closed = True
+            break
+        order.append(nxt)
+        prev, cur = cur, nxt
+    assert closed and len(order) >= 3
+    rim = verts[np.asarray(order, dtype=np.int64)]
+    theta = np.empty(rim.shape[0], dtype=np.float64)
+    for i in range(rim.shape[0]):
+        chord = float(np.linalg.norm(rim[(i + 1) % rim.shape[0]] - rim[i]))
+        theta[i] = 2.0 * math.asin(min(1.0, chord / (2.0 * a)))
+    return rim, theta
+
+
+def test_mesh3d_c09_dome_fractions_and_warnings(tmp_path: Path) -> None:
+    pytest.importorskip("OCP")
+    from boxrad.config import Config
+    from boxrad.geom.geometry import build_geometry
+    from boxrad.validation import step_fixtures as fx
+
+    a = 0.025
+    cfg, geom, derived, fr = _fractions_for_dome(tmp_path, 5.0)
+    rd = geom.radiators[0]
+    sum_a = float(np.sum(fr.radiator_a[0]))
+    rim_a = float(rd.outline.area)
+    print("sum_a:", sum_a, "rim polygon:", rim_a, "S_exact:", rd.area)
+    assert _rel(sum_a, rim_a, 1e-12)
+    assert _rel(rd.area, sum_a, 1e-12)
+    pi_a2 = math.pi * a * a
+    center = np.asarray(rd.pose.position, dtype=np.float64)
+    e_hat = rd.pose.R[:, 2]
+    defl = float(geom.provenance["deflection_m"])
+    rim, theta = _ordered_rim_vertices(
+        rd.vertices_world,
+        rd.triangles,
+        center=center,
+        e_hat=e_hat,
+        a=a,
+        deflection_m=defl,
+    )
+    radii = _in_plane_radii(rim, center, e_hat)
+    assert np.max(np.abs(radii - a)) <= 1e-9
+
+    n_rim = int(rim.shape[0])
+    assert abs(float(np.sum(theta)) - 2.0 * math.pi) <= 1e-12
+    seg = float(np.sum(0.5 * a * a * (theta - np.sin(theta))))
+    gap = pi_a2 - sum_a
+    # gap = pi a^2 - sum_a cancels ~2e-3 m^2 operands; tolerance is relative to pi a^2, not to gap
+    assert abs(gap - seg) <= 1e-12 * np.pi * a**2
+
+    sag = a * (1.0 - np.cos(0.5 * theta))
+    s_max = float(np.max(sag))
+    bound = (4.0 / 3.0) * (s_max / a) * pi_a2
+    print(
+        "rim edges:", n_rim,
+        "theta min/max:", float(np.min(theta)), float(np.max(theta)),
+        "s_max:", s_max,
+        "pi a^2 - sum_a:", gap, "seg:", seg, "bound:", bound,
+    )
+    assert gap <= bound + 1e-15 * max(pi_a2, 1.0)
+
+    p = tmp_path / "c09_dome_w.step"
+    fx.c09_dome(p)
+    with warnings.catch_warnings(record=True) as wrec:
+        warnings.simplefilter("always")
+        build_geometry(
+            Config.from_dict(_dome_step_cfg("c09_dome.step")),
+            config_dir=tmp_path,
+        )
+    depth_msgs = [str(x.message) for x in wrec if "radiator depth" in str(x.message)]
+    print("depth warnings (h=5 mm):", depth_msgs)
+    assert depth_msgs
+
+    cfg2 = Config.from_dict(_dome_step_cfg("c09_dome.step"))
+    cfg2.numerics.h_override = 2.5e-3
+    cfg2.numerics.ppw = 120.0
+    cfg2.band.f_max = 3000.0
+    with warnings.catch_warnings(record=True) as wrec2:
+        warnings.simplefilter("always")
+        build_geometry(cfg2, config_dir=tmp_path)
+    depth_msgs2 = [str(x.message) for x in wrec2 if "radiator depth" in str(x.message)]
+    print("depth warnings (h=2.5 mm):", depth_msgs2)
+    assert not depth_msgs2
+
+
+def test_mesh3d_partial_skin_raises(tmp_path: Path) -> None:
+    pytest.importorskip("OCP")
+    from boxrad.config import Config
+    from boxrad.geom.geometry import build_geometry
+    from boxrad.validation import step_fixtures as fx
+
+    p = tmp_path / "partial.step"
+    fx.c09_dome_partial_skin(p)
+    with pytest.raises(ValueError, match="split the face"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            build_geometry(
+                Config.from_dict(_dome_step_cfg("partial.step")),
+                config_dir=tmp_path,
+            )
+
+
+def test_mesh3d_dome_radiator_weights_nonnegative(tmp_path: Path) -> None:
+    pytest.importorskip("OCP")
+    _, _, _, fr = _fractions_for_dome(tmp_path, 5.0)
+    areas = fr.radiator_a[0]
+    assert np.all(areas >= -1e-15)
+
+
+def test_mesh3d_dome_dry_run_report(tmp_path: Path) -> None:
+    pytest.importorskip("OCP")
+    import json
+
+    from boxrad.config import Config
+    from boxrad.report import geom_report
+    from boxrad.validation import step_fixtures as fx
+
+    p = tmp_path / "c09_dome.step"
+    fx.c09_dome(p)
+    cfg_path = tmp_path / "run.json"
+    cfg_path.write_text(json.dumps(_dome_step_cfg("c09_dome.step")), encoding="utf-8")
+    cfg = Config.from_file(cfg_path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        rep = geom_report(cfg, config_dir=tmp_path, cfg_path=cfg_path)
+    rd = rep["radiators"][0]
+    assert rd["shape"] == "mesh3d"
+    assert "S_exact_m2" in rd
+    assert "depth_m" in rd
+    print("dry-run radiator:", rd)
