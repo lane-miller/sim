@@ -350,6 +350,19 @@ _DOME_A_MM = 25.0
 _DOME_SKIN_MM = _SKIN_MM
 
 
+def c09_circle_skin_d50(path: str | Path, unit: str = "MM") -> None:
+    """Circular flat skin d = 50 mm (a = 25 mm) centered on the c09 front face."""
+    enc = _c09_enclosure_only()
+    face = ocp.planar_face_circle((0.0, 0.0, 0.0), _DOME_A_MM)
+    rad = ocp.prism_of_face(face, (0.0, 0.0, _SKIN_MM))
+    ocp.write_named_step(
+        path,
+        [("speaker", enc), ("woofer_skin", rad)],
+        unit=unit,
+        quiet=True,
+    )
+
+
 def _spherical_cap_mm(a_mm: float, hd_mm: float):
     """Spherical cap on z >= 0, rim radius ``a_mm`` and height ``hd_mm`` (mm)."""
     r = (a_mm * a_mm + hd_mm * hd_mm) / (2.0 * hd_mm)

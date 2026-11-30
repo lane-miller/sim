@@ -259,19 +259,87 @@ def seating_check(
         )
 
 
+def _radiator_tri_mesh(radiator: RadiatorGeom) -> TriMesh:
+    return TriMesh(
+        vertices=np.asarray(radiator.vertices_world, dtype=_F64),
+        faces=np.asarray(radiator.triangles, dtype=np.int64),
+    )
+
+
+def _bbox_length(vertices: np.ndarray) -> float:
+    lo = vertices.min(axis=0)
+    hi = vertices.max(axis=0)
+    return float(np.linalg.norm(hi - lo))
+
+
+def _mesh3d_clearance_rays(
+    radiator: RadiatorGeom,
+    L_bbox: float,
+    *,
+    n: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Ray origins at triangle centroids + eps * outward normal; direction = radiator axis."""
+    verts = np.asarray(radiator.vertices_world, dtype=_F64)
+    tris = np.asarray(radiator.triangles, dtype=np.int64)
+    if tris.shape[0] == 0:
+        return np.zeros((0, 3), dtype=_F64), np.zeros(3, dtype=_F64)
+    e_hat = np.asarray(radiator.pose.R[:, 2], dtype=_F64)
+    e_hat = e_hat / np.linalg.norm(e_hat)
+    eps = 1e-9 * L_bbox
+    v0 = verts[tris[:, 0]]
+    v1 = verts[tris[:, 1]]
+    v2 = verts[tris[:, 2]]
+    cents = (v0 + v1 + v2) / 3.0
+    n_tri = np.cross(v1 - v0, v2 - v0)
+    ln = np.linalg.norm(n_tri, axis=1, keepdims=True)
+    ln = np.maximum(ln, 1e-30)
+    n_tri = n_tri / ln
+    flip = np.sum(n_tri * e_hat, axis=1) < 0.0
+    n_tri[flip] *= -1.0
+    origins = cents + eps * n_tri
+    if origins.shape[0] > n:
+        idx = np.linspace(0, origins.shape[0] - 1, n, dtype=int)
+        origins = origins[idx]
+    return origins, e_hat
+
+
+def _ray_obstacle_distance(
+    origin: np.ndarray,
+    direction: np.ndarray,
+    solid: TriMesh,
+    exclude: TriMesh | None,
+    L_bbox: float,
+    *,
+    skip_tol: float,
+) -> float:
+    """Nearest positive hit on solid, skipping hits on exclude mesh triangles."""
+    d = np.asarray(direction, dtype=_F64)
+    d = d / np.linalg.norm(d)
+    o = np.asarray(origin, dtype=_F64)
+    advance = 1e-9 * L_bbox
+    skip_tol = max(skip_tol, advance)
+    for _ in range(32):
+        t_solid = ray_mesh_nearest(o, d, solid)
+        t_ex = math.inf
+        if exclude is not None and exclude.faces.shape[0] > 0:
+            t_ex = ray_mesh_nearest(o, d, exclude)
+        finite = [t for t in (t_solid, t_ex) if np.isfinite(t)]
+        if not finite:
+            return math.inf
+        t_near = min(finite)
+        if t_near <= skip_tol:
+            o = o + (t_near + advance) * d
+            continue
+        if np.isfinite(t_ex) and t_ex == t_near and (not np.isfinite(t_solid) or t_ex < t_solid):
+            o = o + (t_ex + advance) * d
+            continue
+        if np.isfinite(t_solid):
+            return float(t_solid)
+        return math.inf
+    return math.inf
+
+
 def _radiator_sample_points(radiator: RadiatorGeom, *, n: int = 64) -> np.ndarray:
-    if radiator.kind == "mesh3d":
-        verts = np.asarray(radiator.vertices_world, dtype=_F64)
-        tris = np.asarray(radiator.triangles, dtype=np.int64)
-        if tris.shape[0] == 0:
-            return np.zeros((0, 2), dtype=_F64)
-        cents_w = np.mean(verts[tris], axis=1)
-        t = radiator.pose.position
-        local = (cents_w - t) @ radiator.pose.R
-        if local.shape[0] <= n:
-            return local[:, :2].astype(_F64)
-        idx = np.linspace(0, local.shape[0] - 1, n, dtype=int)
-        return local[idx, :2].astype(_F64)
     ring = radiator.outline.outer
     n_ring = min(ring.shape[0], max(n // 4, 8))
     idx = np.linspace(0, ring.shape[0] - 1, n_ring, dtype=int)
@@ -303,30 +371,55 @@ def _ray_plane_hit(
     return float(t_hit)
 
 
+def radiator_clearance_dists(
+    geometry: Geometry,
+    radiator: RadiatorGeom,
+    *,
+    n: int = 64,
+) -> np.ndarray:
+    L_bbox = _bbox_length(geometry.solid.vertices)
+    skip_tol = float(geometry.provenance.get("deflection_m", 1e-9 * L_bbox))
+    skip_tol = max(skip_tol, 1e-9 * L_bbox)
+    dists: list[float] = []
+    if radiator.kind == "mesh3d":
+        origins, e_hat = _mesh3d_clearance_rays(radiator, L_bbox, n=n)
+        rad_mesh = _radiator_tri_mesh(radiator)
+        for o in origins:
+            t_mesh = _ray_obstacle_distance(
+                o, e_hat, geometry.solid, rad_mesh, L_bbox, skip_tol=skip_tol
+            )
+            t_plane = math.inf
+            for pl in geometry.planes:
+                t_pl = _ray_plane_hit(o, e_hat, pl)
+                t_plane = min(t_plane, t_pl)
+            dists.append(min(t_mesh, t_plane))
+    else:
+        samples = _radiator_sample_points(radiator, n=n)
+        n_hat = radiator.pose.R[:, 2]
+        n_hat = n_hat / np.linalg.norm(n_hat)
+        offset = 1e-7
+        for q in samples:
+            p = radiator.pose.to_world(np.array([q[0], q[1], 0.0], dtype=_F64))
+            o = p + offset * n_hat
+            t_mesh = ray_mesh_nearest(o, n_hat, geometry.solid)
+            t_plane = math.inf
+            for pl in geometry.planes:
+                t_pl = _ray_plane_hit(o, n_hat, pl)
+                t_plane = min(t_plane, t_pl)
+            dist = min(t_mesh, t_plane)
+            if dist < math.inf:
+                dist += offset
+            dists.append(dist)
+    return np.asarray(dists, dtype=_F64)
+
+
 def radiator_clearance(
     geometry: Geometry,
     radiator: RadiatorGeom,
     *,
     n: int = 64,
 ) -> tuple[float, float]:
-    samples = _radiator_sample_points(radiator, n=n)
-    n_hat = radiator.pose.R[:, 2]
-    n_hat = n_hat / np.linalg.norm(n_hat)
-    offset = 1e-7
-    dists: list[float] = []
-    for q in samples:
-        p = radiator.pose.to_world(np.array([q[0], q[1], 0.0], dtype=_F64))
-        o = p + offset * n_hat
-        t_mesh = ray_mesh_nearest(o, n_hat, geometry.solid)
-        t_plane = math.inf
-        for pl in geometry.planes:
-            t_pl = _ray_plane_hit(o, n_hat, pl)
-            t_plane = min(t_plane, t_pl)
-        dist = min(t_mesh, t_plane)
-        if dist < math.inf:
-            dist += offset
-        dists.append(dist)
-    arr = np.asarray(dists, dtype=_F64)
+    arr = radiator_clearance_dists(geometry, radiator, n=n)
     cmin = float(np.min(arr))
     cmed = float(np.median(arr))
     radiator.clearance_min = cmin

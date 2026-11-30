@@ -11,6 +11,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from boxrad.validation.dome_rim import (  # noqa: E402
+    in_plane_radii as _in_plane_radii,
+    ordered_rim_vertices as _ordered_rim_vertices,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
 S3P = ROOT / "configs" / "showcase" / "s3p_c09_parametric.json"
 S4 = ROOT / "configs" / "showcase" / "s4_tilted.json"
@@ -827,80 +832,6 @@ def test_mesh3d_c09_dome_geometry(c09_dome_mesh3d_module) -> None:
     print("depth_m:", rd.depth_m, "deflection:", defl)
 
 
-def _weld_vertices(verts: np.ndarray, tris: np.ndarray, *, decimals: int = 11):
-    """Merge coincident mesh vertices so boundary loops are well-formed."""
-    keys: dict[tuple[float, ...], int] = {}
-    remap = np.empty(verts.shape[0], dtype=np.int64)
-    unique: list[np.ndarray] = []
-    for i, p in enumerate(verts):
-        key = tuple(np.round(p, decimals))
-        if key not in keys:
-            keys[key] = len(unique)
-            unique.append(p)
-        remap[i] = keys[key]
-    return np.asarray(unique, dtype=np.float64), remap[tris]
-
-
-def _in_plane_radii(
-    points: np.ndarray, center: np.ndarray, e_hat: np.ndarray
-) -> np.ndarray:
-    d = points - center
-    d -= (d @ e_hat)[:, np.newaxis] * e_hat
-    return np.linalg.norm(d, axis=1)
-
-
-def _ordered_rim_vertices(
-    verts: np.ndarray,
-    tris: np.ndarray,
-    *,
-    center: np.ndarray,
-    e_hat: np.ndarray,
-    a: float,
-    deflection_m: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Tessellated circular-rim boundary vertices in edge order; returns (ring, theta_i)."""
-    verts, tris = _weld_vertices(verts, tris)
-    radii_all = _in_plane_radii(verts, center, e_hat)
-    rtol = max(5.0 * deflection_m, 1e-9)
-    on_circle = (radii_all >= a - rtol) & (radii_all <= a + rtol)
-    edge_count: dict[tuple[int, int], int] = {}
-    for tri in tris:
-        for e in range(3):
-            i, j = int(tri[e]), int(tri[(e + 1) % 3])
-            key = (i, j) if i < j else (j, i)
-            edge_count[key] = edge_count.get(key, 0) + 1
-    rim_edges = [
-        k for k, c in edge_count.items() if c == 1 and on_circle[k[0]] and on_circle[k[1]]
-    ]
-    assert len(rim_edges) >= 3, f"expected rim edges on r=a, got {len(rim_edges)}"
-    from collections import defaultdict
-
-    adj: dict[int, list[int]] = defaultdict(list)
-    for i, j in rim_edges:
-        adj[i].append(j)
-        adj[j].append(i)
-    i0, j0 = rim_edges[0]
-    order = [i0, j0]
-    prev, cur, closed = i0, j0, False
-    for _ in range(len(rim_edges) + 2):
-        nbrs = [n for n in adj[cur] if n != prev]
-        if not nbrs:
-            break
-        nxt = nbrs[0]
-        if nxt == order[0]:
-            closed = True
-            break
-        order.append(nxt)
-        prev, cur = cur, nxt
-    assert closed and len(order) >= 3
-    rim = verts[np.asarray(order, dtype=np.int64)]
-    theta = np.empty(rim.shape[0], dtype=np.float64)
-    for i in range(rim.shape[0]):
-        chord = float(np.linalg.norm(rim[(i + 1) % rim.shape[0]] - rim[i]))
-        theta[i] = 2.0 * math.asin(min(1.0, chord / (2.0 * a)))
-    return rim, theta
-
-
 def test_mesh3d_c09_dome_fractions_and_warnings(c09_dome_mesh3d_module) -> None:
     from boxrad.config import Config
     from boxrad.geom.geometry import build_geometry
@@ -921,7 +852,7 @@ def test_mesh3d_c09_dome_fractions_and_warnings(c09_dome_mesh3d_module) -> None:
     center = np.asarray(rd.pose.position, dtype=np.float64)
     e_hat = rd.pose.R[:, 2]
     defl = float(geom.provenance["deflection_m"])
-    rim, theta = _ordered_rim_vertices(
+    rim, theta, _ = _ordered_rim_vertices(
         rd.vertices_world,
         rd.triangles,
         center=center,
@@ -996,6 +927,88 @@ def test_mesh3d_dome_radiator_weights_nonnegative(c09_dome_mesh3d_module) -> Non
     _, _, _, fr = _fractions_for_dome(tmp_path, 5.0, cfg=cfg, geom=geom)
     areas = fr.radiator_a[0]
     assert np.all(areas >= -1e-15)
+
+
+_C09_FLAT_CLEARANCE_MIN = math.inf
+_C09_FLAT_CLEARANCE_MED = math.inf
+
+
+def test_step_c09_flat_clearance_unchanged(tmp_path: Path) -> None:
+    pytest.importorskip("OCP")
+    from boxrad.config import Config
+    from boxrad.geom.geometry import build_geometry, radiator_clearance
+    from boxrad.validation import step_fixtures as fx
+
+    p = tmp_path / "c09.step"
+    fx.c09_named(p)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        g = build_geometry(
+            Config.from_dict(_step_cfg("c09.step")),
+            config_dir=tmp_path,
+        )
+    rd = g.radiators[0]
+    cmin, cmed = radiator_clearance(g, rd, n=64)
+    assert cmin == _C09_FLAT_CLEARANCE_MIN
+    assert cmed == _C09_FLAT_CLEARANCE_MED
+
+
+def test_mesh3d_c09_dome_clearance_free_field(c09_dome_mesh3d_module) -> None:
+    from boxrad.geom.geometry import build_geometry, clearance_warnings, radiator_clearance
+
+    _, cfg, geom = c09_dome_mesh3d_module
+    rd = geom.radiators[0]
+    cmin, cmed = radiator_clearance(geom, rd, n=64)
+    print("dome free-field clearance min/med:", cmin, cmed)
+    assert math.isinf(cmin)
+    assert math.isinf(cmed)
+    assert clearance_warnings(geom, float(cfg.numerics.h_override)) == []
+
+
+def test_mesh3d_c09_dome_clearance_environment_plane(tmp_path: Path) -> None:
+    pytest.importorskip("OCP")
+    from boxrad.config import Config
+    from boxrad.geom.geometry import (
+        build_geometry,
+        radiator_clearance,
+        radiator_clearance_dists,
+    )
+    from boxrad.geomderive import derive_geom
+    from boxrad.validation import step_fixtures as fx
+
+    hd = 0.01
+    d_plane = 0.05
+    p = tmp_path / "c09_dome.step"
+    fx.c09_dome(p)
+    cfg_data = _dome_step_cfg("c09_dome.step")
+    cfg_data["environment"] = {
+        "planes": [{"axis": "z", "side": "+", "offset": d_plane}]
+    }
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        geom = build_geometry(
+            Config.from_dict(cfg_data),
+            config_dir=tmp_path,
+        )
+    cfg = Config.from_dict(cfg_data)
+    rd = geom.radiators[0]
+    defl = float(geom.provenance["deflection_m"])
+    derived, _ = derive_geom(cfg, geom)
+    rim_tol = defl + float(derived.h) / 20.0
+    n_rays = max(64, int(rd.triangles.shape[0]))
+    cmin, cmed = radiator_clearance(geom, rd, n=n_rays)
+    dists = radiator_clearance_dists(geom, rd, n=n_rays)
+    cmax = float(np.max(dists))
+    print(
+        "dome plane clearance min/med/max:",
+        cmin,
+        cmed,
+        cmax,
+        "deflection:",
+        defl,
+    )
+    assert abs(cmin - (d_plane - hd)) <= defl
+    assert abs(cmax - d_plane) <= rim_tol
 
 
 def test_mesh3d_dome_dry_run_report(c09_dome_mesh3d_module) -> None:
