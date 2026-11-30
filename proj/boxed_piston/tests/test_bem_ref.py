@@ -373,7 +373,7 @@ def test_pulsating_sphere_field_at(ka: float, r_mult: float) -> None:
 @pytest.mark.parametrize("ka", [0.2, 1.0, math.pi, 4.0])
 def test_pulsating_sphere_zrad(ka: float):
     """Closed-form z = jka/(1+jka); π case exercises irregular-frequency neighborhood."""
-    sol = _sphere_solution(ka, 10)
+    sol = _sphere_solution(ka, 12)
     z_bem = sol.zrad()
     z_ref = zrad_sphere_analytic(ka)
     assert abs(z_bem - z_ref) <= 0.01

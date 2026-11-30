@@ -6,6 +6,7 @@ import hashlib
 import math
 import warnings
 from pathlib import Path
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -29,6 +30,23 @@ _F64 = np.float64
 _ANGULAR_DEG = 5.0
 _CONTACT_TOL_M = 1e-6
 _PLANE_TOL = 1e-9
+_BBOX_PREFILTER_M = 1e-6
+
+
+def _bbox_gap_m(
+    box_a_mm: tuple[float, float, float, float, float, float],
+    box_b_mm: tuple[float, float, float, float, float, float],
+) -> float:
+    """Axis-aligned gap between two boxes (OCP mm coords), returned in meters."""
+    lo_a = np.array(box_a_mm[:3], dtype=_F64) * 1e-3
+    hi_a = np.array(box_a_mm[3:], dtype=_F64) * 1e-3
+    lo_b = np.array(box_b_mm[:3], dtype=_F64) * 1e-3
+    hi_b = np.array(box_b_mm[3:], dtype=_F64) * 1e-3
+    gaps: list[float] = []
+    for k in range(3):
+        g = max(float(lo_b[k] - hi_a[k]), float(lo_a[k] - hi_b[k]), 0.0)
+        gaps.append(g)
+    return float(math.sqrt(sum(g * g for g in gaps)))
 
 
 def resolve_step_file_path(
@@ -216,19 +234,206 @@ def _mesh_face_nodes(shape_mm, *, deflection_m: float) -> tuple[list[Any], dict[
     return faces, nodes_by_face
 
 
+def _faces_compound_near_bbox(
+    shape_mm,
+    ref_bbox_mm: tuple[float, float, float, float, float, float],
+) -> Any:
+    near: list[Any] = []
+    for face in ocp.iterate_faces(shape_mm):
+        if _bbox_gap_m(ocp.bbox(face), ref_bbox_mm) <= _BBOX_PREFILTER_M:
+            near.append(face)
+    if not near:
+        return shape_mm
+    if len(near) == 1:
+        return near[0]
+    return ocp.solid_compound(near)
+
+
+@dataclass
+class _FaceDistCache:
+    all_contact: bool | None = None
+    distances: list[float] | None = None
+
+
+class _DistanceQueryBuild:
+    """Per-build B-rep node distances from source faces to a target shape."""
+
+    def __init__(
+        self,
+        source_mm,
+        target_mm,
+        *,
+        deflection_m: float,
+        ref_bbox_mm: tuple[float, float, float, float, float, float],
+        slow: bool = False,
+    ) -> None:
+        self._source_mm = source_mm
+        self._target_mm = target_mm
+        self._deflection_m = deflection_m
+        self._ref_bbox_mm = ref_bbox_mm
+        self._slow = slow
+        self._faces: list[Any] | None = None
+        self._nodes_by_face: dict[int, list[tuple[float, float, float]]] | None = None
+        self._target_by_face: dict[int, Any] = {}
+        self._cache: dict[int, _FaceDistCache] = {}
+
+    def _ensure_mesh(self) -> None:
+        if self._faces is None:
+            self._faces, self._nodes_by_face = _mesh_face_nodes(
+                self._source_mm, deflection_m=self._deflection_m
+            )
+
+    def faces(self) -> list[Any]:
+        self._ensure_mesh()
+        assert self._faces is not None
+        return self._faces
+
+    def _near_face_ids(self) -> list[int]:
+        self._ensure_mesh()
+        assert self._faces is not None and self._nodes_by_face is not None
+        out: list[int] = []
+        for fid, _pts in self._nodes_by_face.items():
+            face_bbox = ocp.bbox(self._faces[fid])
+            if _bbox_gap_m(face_bbox, self._ref_bbox_mm) > _BBOX_PREFILTER_M:
+                continue
+            out.append(fid)
+        return out
+
+    def _target_for_face(self, fid: int) -> Any:
+        if self._slow:
+            return self._target_mm
+        if fid not in self._target_by_face:
+            assert self._faces is not None
+            face_bbox = ocp.bbox(self._faces[fid])
+            self._target_by_face[fid] = _faces_compound_near_bbox(
+                self._target_mm, face_bbox
+            )
+        return self._target_by_face[fid]
+
+    def all_nodes_contact(self, fid: int) -> bool:
+        """True iff every meshed node on the face is within contact tolerance."""
+        entry = self._cache.get(fid)
+        if entry is not None:
+            if entry.distances is not None:
+                return bool(entry.distances) and all(
+                    d <= _CONTACT_TOL_M for d in entry.distances
+                )
+            if entry.all_contact is not None:
+                return entry.all_contact
+        self._ensure_mesh()
+        assert self._nodes_by_face is not None
+        pts = self._nodes_by_face.get(fid, [])
+        if not pts:
+            self._cache[fid] = _FaceDistCache(all_contact=False)
+            return False
+        target = self._target_for_face(fid)
+        for p in pts:
+            if ocp.distance_point_shape(target, p) > _CONTACT_TOL_M:
+                self._cache[fid] = _FaceDistCache(all_contact=False)
+                return False
+        self._cache[fid] = _FaceDistCache(all_contact=True)
+        return True
+
+    def node_distances(self, fid: int) -> list[float]:
+        entry = self._cache.get(fid)
+        if entry is not None and entry.distances is not None:
+            return entry.distances
+        self._ensure_mesh()
+        assert self._nodes_by_face is not None
+        pts = self._nodes_by_face.get(fid, [])
+        if not pts:
+            ds: list[float] = []
+        else:
+            target = self._target_for_face(fid)
+            ds = [ocp.distance_point_shape(target, p) for p in pts]
+        prev = self._cache.get(fid)
+        all_contact = None
+        if prev is not None and prev.all_contact is not None:
+            all_contact = prev.all_contact
+        elif ds:
+            all_contact = all(d <= _CONTACT_TOL_M for d in ds)
+        self._cache[fid] = _FaceDistCache(all_contact=all_contact, distances=ds)
+        return ds
+
+    def by_face_near(self) -> dict[int, list[float]]:
+        return {fid: self.node_distances(fid) for fid in self._near_face_ids()}
+
+
+class _StepContactBuild:
+    def __init__(
+        self,
+        skin_w,
+        solid_union,
+        *,
+        deflection_m: float,
+        slow: bool = False,
+    ) -> None:
+        self.skin_w = skin_w
+        self.solid_union = solid_union
+        self.deflection_m = deflection_m
+        self._skin_to_solid = _DistanceQueryBuild(
+            skin_w,
+            solid_union,
+            deflection_m=deflection_m,
+            ref_bbox_mm=ocp.bbox(solid_union),
+            slow=slow,
+        )
+        self._solid_to_skin = _DistanceQueryBuild(
+            solid_union,
+            skin_w,
+            deflection_m=deflection_m,
+            ref_bbox_mm=ocp.bbox(skin_w),
+            slow=slow,
+        )
+
+    def skin_faces_and_by_face(self) -> tuple[list[Any], dict[int, list[float]]]:
+        return self._skin_to_solid.faces(), self._skin_to_solid.by_face_near()
+
+    def solid_faces_and_by_face(
+        self, solid_faces: list[Any]
+    ) -> dict[int, list[float]]:
+        by_face = self._solid_to_skin.by_face_near()
+        return {
+            fid: ds
+            for fid, ds in by_face.items()
+            if fid < len(solid_faces)
+        }
+
+
+def _node_distances_by_face_slow(
+    shape_mm,
+    solid_mm,
+    *,
+    deflection_m: float,
+    ref_bbox_mm: tuple[float, float, float, float, float, float] | None = None,
+) -> tuple[list[Any], dict[int, list[float]]]:
+    faces, nodes_by_face = _mesh_face_nodes(shape_mm, deflection_m=deflection_m)
+    if ref_bbox_mm is None:
+        ref_bbox_mm = ocp.bbox(solid_mm)
+    by_face: dict[int, list[float]] = {}
+    for fid, pts in nodes_by_face.items():
+        face_bbox = ocp.bbox(faces[fid])
+        if _bbox_gap_m(face_bbox, ref_bbox_mm) > _BBOX_PREFILTER_M:
+            continue
+        by_face[fid] = [
+            ocp.distance_point_shape(solid_mm, p) for p in pts
+        ]
+    return faces, by_face
+
+
 def _node_distances_by_face(
     shape_mm,
     solid_mm,
     *,
     deflection_m: float,
+    ref_bbox_mm: tuple[float, float, float, float, float, float] | None = None,
+    contact_build: _StepContactBuild | None = None,
 ) -> tuple[list[Any], dict[int, list[float]]]:
-    faces, nodes_by_face = _mesh_face_nodes(shape_mm, deflection_m=deflection_m)
-    by_face: dict[int, list[float]] = {}
-    for fid, pts in nodes_by_face.items():
-        by_face[fid] = [
-            ocp.distance_point_shape(solid_mm, p) for p in pts
-        ]
-    return faces, by_face
+    del ref_bbox_mm, shape_mm, solid_mm
+    if contact_build is not None:
+        return contact_build.skin_faces_and_by_face()
+    build = _StepContactBuild(shape_mm, solid_mm, deflection_m=deflection_m)
+    return build.skin_faces_and_by_face()
 
 
 def _thin_flat_base_face(
@@ -237,12 +442,16 @@ def _thin_flat_base_face(
     *,
     deflection_m: float,
     part: str,
+    contact_build: _StepContactBuild | None = None,
 ) -> tuple[Any, float]:
     """v1 §1.4: two parallel planar faces ≥ 95% of planar skin area; base touches solid."""
     from OCP.GeomAbs import GeomAbs_Plane
 
     faces, by_face = _node_distances_by_face(
-        shape_mm, solid_mm, deflection_m=deflection_m
+        shape_mm,
+        solid_mm,
+        deflection_m=deflection_m,
+        contact_build=contact_build,
     )
     planar: list[tuple[int, Any, np.ndarray, float, float]] = []
     for fid, face in enumerate(faces):
@@ -466,15 +675,23 @@ def _skin_contact_faces(
     *,
     deflection_m: float,
     part: str,
+    contact_build: _StepContactBuild | None = None,
 ) -> tuple[list[tuple[int, Any]], float]:
-    faces, by_face = _node_distances_by_face(
-        skin_w, solid_union, deflection_m=deflection_m
+    q = (
+        contact_build._skin_to_solid
+        if contact_build is not None
+        else _StepContactBuild(
+            skin_w, solid_union, deflection_m=deflection_m
+        )._skin_to_solid
     )
+    faces = q.faces()
     contact: list[tuple[int, Any]] = []
     t_skin = 0.0
     for fid, face in enumerate(faces):
-        ds = by_face.get(fid, [])
-        if ds and all(d <= _CONTACT_TOL_M for d in ds):
+        if not q.all_nodes_contact(fid):
+            continue
+        ds = q.node_distances(fid)
+        if ds:
             contact.append((fid, face))
             t_skin = max(t_skin, max(ds))
     if not contact:
@@ -533,15 +750,18 @@ def _solid_radiating_faces(
     skin_w,
     *,
     deflection_m: float,
+    contact_build: _StepContactBuild | None = None,
 ) -> list[int]:
-    faces, nodes_by_face = _mesh_face_nodes(solid_w, deflection_m=deflection_m)
-    by_face: dict[int, list[float]] = {}
-    for fid, pts in nodes_by_face.items():
-        by_face[fid] = [ocp.distance_point_shape(skin_w, p) for p in pts]
+    solid_faces = list(ocp.iterate_faces(solid_w))
+    if contact_build is not None:
+        by_face = contact_build.solid_faces_and_by_face(solid_faces)
+    else:
+        build = _StepContactBuild(skin_w, solid_w, deflection_m=deflection_m)
+        by_face = build.solid_faces_and_by_face(solid_faces)
     from OCP.GeomAbs import GeomAbs_Plane
 
     radiating: list[int] = []
-    faces = list(ocp.iterate_faces(solid_w))
+    faces = solid_faces
     for fid, ds in by_face.items():
         if not ds:
             continue
@@ -569,6 +789,77 @@ def _solid_radiating_faces(
         if ocp.face_surface_kind(faces[fid]) != GeomAbs_Plane:
             nonplanar.append(fid)
     return nonplanar if nonplanar else radiating
+
+
+def _slow_mesh3d_radiator_metrics(
+    skin_w,
+    solid_union,
+    *,
+    deflection_m: float,
+) -> tuple[frozenset[int], np.ndarray, np.ndarray, float]:
+    """Exhaustive B-rep distances (whole target shape); test reference only."""
+    slow = _StepContactBuild(
+        skin_w, solid_union, deflection_m=deflection_m, slow=True
+    )
+    t_skin = _max_skin_thickness_m(
+        skin_w, solid_union, deflection_m=deflection_m
+    )
+    rad_ids = _solid_radiating_faces(
+        solid_union,
+        skin_w,
+        deflection_m=deflection_m,
+        contact_build=slow,
+    )
+    verts, tris = _triangles_from_solid_faces(
+        solid_union, rad_ids, deflection_m=deflection_m
+    )
+    return frozenset(rad_ids), verts, tris, t_skin
+
+
+def _mesh3d_radiator_metrics(
+    skin_w,
+    solid_union,
+    *,
+    deflection_m: float,
+    contact_build: _StepContactBuild | None = None,
+) -> tuple[frozenset[int], np.ndarray, np.ndarray, float]:
+    if contact_build is None:
+        contact_build = _StepContactBuild(
+            skin_w, solid_union, deflection_m=deflection_m
+        )
+    t_skin = _max_skin_thickness_m_with_build(
+        skin_w, solid_union, deflection_m=deflection_m, contact_build=contact_build
+    )
+    rad_ids = _solid_radiating_faces(
+        solid_union,
+        skin_w,
+        deflection_m=deflection_m,
+        contact_build=contact_build,
+    )
+    verts, tris = _triangles_from_solid_faces(
+        solid_union, rad_ids, deflection_m=deflection_m
+    )
+    return frozenset(rad_ids), verts, tris, t_skin
+
+
+def _slow_flat_skin_thickness_m(
+    skin_w,
+    solid_union,
+    *,
+    deflection_m: float,
+    part: str,
+) -> float:
+    slow = _StepContactBuild(
+        skin_w, solid_union, deflection_m=deflection_m, slow=True
+    )
+    _face, t_skin = _thin_flat_base_face(
+        skin_w,
+        solid_union,
+        deflection_m=deflection_m,
+        part=part,
+        contact_build=slow,
+    )
+    return t_skin
 
 
 def _triangles_from_solid_faces(
@@ -639,17 +930,22 @@ def _rim_wire_from_skin(
     *,
     deflection_m: float,
     outline_deflection_m: float,
+    contact_build: _StepContactBuild | None = None,
 ) -> np.ndarray:
     from OCP.BRepTools import BRepTools
 
-    faces, by_face = _node_distances_by_face(
-        skin_w, solid_union, deflection_m=deflection_m
+    q = (
+        contact_build._skin_to_solid
+        if contact_build is not None
+        else _StepContactBuild(
+            skin_w, solid_union, deflection_m=deflection_m
+        )._skin_to_solid
     )
+    faces = q.faces()
     best_face = None
     best_area = -1.0
     for fid, face in enumerate(faces):
-        ds = by_face.get(fid, [])
-        if not ds or not all(d <= _CONTACT_TOL_M for d in ds):
+        if not q.all_nodes_contact(fid):
             continue
         area = _face_area_m2(face)
         if area > best_area:
@@ -666,6 +962,17 @@ def _rim_wire_from_skin(
     return rim
 
 
+def _max_skin_thickness_m_with_build(
+    skin_w,
+    solid_union,
+    *,
+    deflection_m: float,
+    contact_build: _StepContactBuild,
+) -> float:
+    del contact_build
+    return _max_skin_thickness_m(skin_w, solid_union, deflection_m=deflection_m)
+
+
 def _mesh3d_radiator(
     *,
     name: str,
@@ -677,21 +984,29 @@ def _mesh3d_radiator(
     deflection_m: float,
     outline_deflection_m: float,
     h_nom: float,
+    contact_build: _StepContactBuild | None = None,
 ):
     from boxrad.geom.geometry import RadiatorGeom
 
-    skin_w = ocp.transform_shape(skin_shape_mm, R, t)
-    solid_union = (
-        ocp.solid_compound(solid_shapes_mm)
-        if len(solid_shapes_mm) > 1
-        else solid_shapes_mm[0]
-    )
+    if contact_build is not None:
+        skin_w = contact_build.skin_w
+        solid_union = contact_build.solid_union
+    else:
+        skin_w = ocp.transform_shape(skin_shape_mm, R, t)
+        solid_union = (
+            ocp.solid_compound(solid_shapes_mm)
+            if len(solid_shapes_mm) > 1
+            else solid_shapes_mm[0]
+        )
+        contact_build = _StepContactBuild(
+            skin_w, solid_union, deflection_m=deflection_m
+        )
     solid_w = solid_union
-    t_skin = _max_skin_thickness_m(
-        skin_w, solid_union, deflection_m=deflection_m
+    t_skin = _max_skin_thickness_m_with_build(
+        skin_w, solid_union, deflection_m=deflection_m, contact_build=contact_build
     )
     rad_face_ids = _solid_radiating_faces(
-        solid_w, skin_w, deflection_m=deflection_m
+        solid_w, skin_w, deflection_m=deflection_m, contact_build=contact_build
     )
     verts, tris = _triangles_from_solid_faces(
         solid_w, rad_face_ids, deflection_m=deflection_m
@@ -701,6 +1016,7 @@ def _mesh3d_radiator(
         solid_union,
         deflection_m=deflection_m,
         outline_deflection_m=outline_deflection_m,
+        contact_build=contact_build,
     )
     if radiator_spec.axis is not None:
         e_probe = np.asarray(radiator_spec.axis, dtype=_F64).reshape(3)
@@ -800,15 +1116,20 @@ def _has_nonplanar_skin_contact(
     solid_union,
     *,
     deflection_m: float,
+    contact_build: _StepContactBuild | None = None,
 ) -> bool:
     from OCP.GeomAbs import GeomAbs_Plane
 
-    faces, by_face = _node_distances_by_face(
-        skin_w, solid_union, deflection_m=deflection_m
+    q = (
+        contact_build._skin_to_solid
+        if contact_build is not None
+        else _StepContactBuild(
+            skin_w, solid_union, deflection_m=deflection_m
+        )._skin_to_solid
     )
+    faces = q.faces()
     for fid, face in enumerate(faces):
-        ds = by_face.get(fid, [])
-        if not ds or not all(d <= _CONTACT_TOL_M for d in ds):
+        if not q.all_nodes_contact(fid):
             continue
         if ocp.face_surface_kind(face) != GeomAbs_Plane:
             return True
@@ -833,7 +1154,12 @@ def _build_step_radiator(
         if len(solid_shapes_mm) > 1
         else solid_shapes_mm[0]
     )
-    if _has_nonplanar_skin_contact(skin_w, solid_union, deflection_m=deflection_m):
+    contact_build = _StepContactBuild(
+        skin_w, solid_union, deflection_m=deflection_m
+    )
+    if _has_nonplanar_skin_contact(
+        skin_w, solid_union, deflection_m=deflection_m, contact_build=contact_build
+    ):
         return _mesh3d_radiator(
             name=name,
             skin_shape_mm=skin_shape_mm,
@@ -844,6 +1170,7 @@ def _build_step_radiator(
             deflection_m=deflection_m,
             outline_deflection_m=outline_deflection_m,
             h_nom=h_nom,
+            contact_build=contact_build,
         )
     return _flat_radiator(
         name=name,
@@ -854,6 +1181,7 @@ def _build_step_radiator(
         deflection_m=deflection_m,
         outline_deflection_m=outline_deflection_m,
         h_nom=h_nom,
+        contact_build=contact_build,
     )
 
 
@@ -867,20 +1195,29 @@ def _flat_radiator(
     deflection_m: float,
     outline_deflection_m: float,
     h_nom: float,
+    contact_build: _StepContactBuild | None = None,
 ):
     from boxrad.geom.geometry import RadiatorGeom
 
-    skin_w = ocp.transform_shape(skin_shape_mm, R, t)
-    solid_union = (
-        ocp.solid_compound(solid_shapes_mm)
-        if len(solid_shapes_mm) > 1
-        else solid_shapes_mm[0]
-    )
+    if contact_build is not None:
+        skin_w = contact_build.skin_w
+        solid_union = contact_build.solid_union
+    else:
+        skin_w = ocp.transform_shape(skin_shape_mm, R, t)
+        solid_union = (
+            ocp.solid_compound(solid_shapes_mm)
+            if len(solid_shapes_mm) > 1
+            else solid_shapes_mm[0]
+        )
+        contact_build = _StepContactBuild(
+            skin_w, solid_union, deflection_m=deflection_m
+        )
     face, t_skin = _thin_flat_base_face(
         skin_w,
         solid_union,
         deflection_m=deflection_m,
         part=name,
+        contact_build=contact_build,
     )
     n1, off1, cen1 = _plane_face_data(face)
     skin_centroid_mm = np.mean(

@@ -290,6 +290,112 @@ def test_solid_parts_touching_disjoint_overlap(tmp_path: Path) -> None:
     assert g_cyl.provenance["precision"] == "union"
 
 
+def _radiating_tri_mesh_key(verts: np.ndarray, tris: np.ndarray) -> tuple:
+    vq = np.round(verts, 12)
+    rows: list[tuple] = []
+    for i0, i1, i2 in tris:
+        tri = np.vstack((vq[i0], vq[i1], vq[i2]))
+        tri.sort(axis=0)
+        rows.append(tuple(tuple(row) for row in tri))
+    return tuple(sorted(rows))
+
+
+def test_node_distance_fast_matches_slow_exhaustive(tmp_path: Path) -> None:
+    pytest.importorskip("OCP")
+    from boxrad.config import Config
+    from boxrad.geom import _ocp as ocp
+    from boxrad.geom.geometry import build_geometry
+    from boxrad.geom.step_geometry import (
+        _StepContactBuild,
+        _mesh3d_radiator_metrics,
+        placement_matrices,
+        _slow_flat_skin_thickness_m,
+        _slow_mesh3d_radiator_metrics,
+        _thin_flat_base_face,
+        _flat_radiator,
+    )
+    from boxrad.geom.step_io import read_step
+    from boxrad.validation import step_fixtures as fx
+
+    p_dome = tmp_path / "c09_dome.step"
+    fx.c09_dome(p_dome)
+    cfg_dome = Config.from_dict(_dome_step_cfg("c09_dome.step"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        g_dome = build_geometry(cfg_dome, config_dir=tmp_path)
+    step_dome = cfg_dome.geometry_spec.parts[0]
+    R, t, _, _, _ = placement_matrices(step_dome)
+    defl = float(g_dome.provenance["deflection_m"])
+    model = read_step(p_dome, deflection_m=defl)
+    skin_mm = model.part("dome_skin").shape
+    solid_mm = model.part("speaker").shape
+    skin_w = ocp.transform_shape(skin_mm, R, t)
+    solid_w = ocp.transform_shape(solid_mm, R, t)
+    slow_ids, slow_v, slow_f, slow_t = _slow_mesh3d_radiator_metrics(
+        skin_w, solid_w, deflection_m=defl
+    )
+    fast_build = _StepContactBuild(skin_w, solid_w, deflection_m=defl)
+    fast_ids, fast_v, fast_f, fast_t = _mesh3d_radiator_metrics(
+        skin_w, solid_w, deflection_m=defl, contact_build=fast_build
+    )
+    rd_dome = g_dome.radiators[0]
+    assert fast_ids == slow_ids
+    assert fast_t == slow_t
+    assert _radiating_tri_mesh_key(rd_dome.vertices_world, rd_dome.triangles) == _radiating_tri_mesh_key(
+        slow_v, slow_f
+    )
+    assert np.allclose(rd_dome.vertices_world, slow_v, atol=0.0, rtol=0.0)
+    assert np.array_equal(rd_dome.triangles, slow_f)
+
+    p_boss = tmp_path / "boss.step"
+    fx.cyl_boss(p_boss)
+    cfg_boss = Config.from_dict(
+        _step_cfg(
+            "boss.step",
+            solid_parts=["enclosure"],
+            radiators=[{"name": "w", "part": "radiator", "motion": "axial"}],
+        )
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        g_boss = build_geometry(cfg_boss, config_dir=tmp_path)
+    step_boss = cfg_boss.geometry_spec.parts[0]
+    R_b, t_b, _, _, _ = placement_matrices(step_boss)
+    defl_b = float(g_boss.provenance["deflection_m"])
+    outline_defl = float(g_boss.provenance["outline_deflection_m"])
+    h_nom = float(g_boss.provenance["h_nominal_m"])
+    model_b = read_step(p_boss, deflection_m=defl_b)
+    skin_b_mm = model_b.part("radiator").shape
+    solid_b_mm = model_b.part("enclosure").shape
+    skin_b = ocp.transform_shape(skin_b_mm, R_b, t_b)
+    solid_b = ocp.transform_shape(solid_b_mm, R_b, t_b)
+    slow_t_boss = _slow_flat_skin_thickness_m(
+        skin_b, solid_b, deflection_m=defl_b, part="w"
+    )
+    fast_b = _StepContactBuild(skin_b, solid_b, deflection_m=defl_b)
+    _, fast_t_boss = _thin_flat_base_face(
+        skin_b, solid_b, deflection_m=defl_b, part="w", contact_build=fast_b
+    )
+    assert fast_t_boss == slow_t_boss
+    slow_rd, _ = _flat_radiator(
+        name="w",
+        skin_shape_mm=skin_b_mm,
+        solid_shapes_mm=[solid_b_mm],
+        R=R_b,
+        t=t_b,
+        deflection_m=defl_b,
+        outline_deflection_m=outline_defl,
+        h_nom=h_nom,
+        contact_build=_StepContactBuild(
+            skin_b, solid_b, deflection_m=defl_b, slow=True
+        ),
+    )
+    rd_boss = g_boss.radiators[0]
+    assert _radiating_tri_mesh_key(rd_boss.vertices_world, rd_boss.triangles) == _radiating_tri_mesh_key(
+        slow_rd.vertices_world, slow_rd.triangles
+    )
+
+
 def test_flat_radiators_c09_and_cyl_boss(tmp_path: Path) -> None:
     pytest.importorskip("OCP")
     from boxrad.config import Config
@@ -639,6 +745,24 @@ def test_step_flat_radiator_outline_centroid_asymmetric(tmp_path: Path) -> None:
         assert pose_diff <= 1e-12
 
 
+@pytest.fixture(scope="module")
+def c09_dome_mesh3d_module(tmp_path_factory):
+    """Shared c09_dome STEP + build_geometry (default h) for mesh3d tests."""
+    pytest.importorskip("OCP")
+    from boxrad.config import Config
+    from boxrad.geom.geometry import build_geometry
+    from boxrad.validation import step_fixtures as fx
+
+    tmp = tmp_path_factory.mktemp("c09_dome_mesh3d")
+    p = tmp / "c09_dome.step"
+    fx.c09_dome(p)
+    cfg = Config.from_dict(_dome_step_cfg("c09_dome.step"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        geom = build_geometry(cfg, config_dir=tmp)
+    return tmp, cfg, geom
+
+
 def _dome_step_cfg(step_file: str, **extra) -> dict:
     return _step_cfg(
         step_file,
@@ -657,40 +781,43 @@ def _dome_step_cfg(step_file: str, **extra) -> dict:
     )
 
 
-def _fractions_for_dome(tmp_path: Path, h_mm: float):
+def _fractions_for_dome(
+    tmp_path: Path,
+    h_mm: float,
+    *,
+    cfg=None,
+    geom=None,
+):
     from boxrad.config import Config
     from boxrad.cutcell import compute_fractions
     from boxrad.geom.geometry import build_geometry
     from boxrad.geomderive import cut_grid, derive_geom
     from boxrad.validation import step_fixtures as fx
 
-    p = tmp_path / "c09_dome.step"
-    fx.c09_dome(p)
-    cfg = Config.from_dict(_dome_step_cfg("c09_dome.step"))
-    cfg.numerics.h_override = h_mm * 1e-3
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        geom = build_geometry(cfg, config_dir=tmp_path)
+    h_m = h_mm * 1e-3
+    if geom is None or cfg is None:
+        p = tmp_path / "c09_dome.step"
+        if not p.is_file():
+            fx.c09_dome(p)
+        cfg = Config.from_dict(_dome_step_cfg("c09_dome.step"))
+        cfg.numerics.h_override = h_m
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            geom = build_geometry(cfg, config_dir=tmp_path)
+    elif abs(float(cfg.numerics.h_override) - h_m) > 0.0:
+        cfg = Config.from_dict(_dome_step_cfg("c09_dome.step"))
+        cfg.numerics.h_override = h_m
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            geom = build_geometry(cfg, config_dir=tmp_path)
     derived, gg = derive_geom(cfg, geom)
     fr = compute_fractions(geom, cut_grid(gg))
     return cfg, geom, derived, fr
 
 
-def test_mesh3d_c09_dome_geometry(tmp_path: Path) -> None:
-    pytest.importorskip("OCP")
-    from boxrad.config import Config
-    from boxrad.geom.geometry import build_geometry
-    from boxrad.validation import step_fixtures as fx
-
+def test_mesh3d_c09_dome_geometry(c09_dome_mesh3d_module) -> None:
+    _, _, g = c09_dome_mesh3d_module
     hd = 0.01
-    p = tmp_path / "c09_dome.step"
-    fx.c09_dome(p)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        g = build_geometry(
-            Config.from_dict(_dome_step_cfg("c09_dome.step")),
-            config_dir=tmp_path,
-        )
     rd = g.radiators[0]
     assert rd.kind == "mesh3d"
     assert np.allclose(rd.pose.R[:, 2], [0, 0, 1], atol=1e-12, rtol=0.0)
@@ -774,14 +901,16 @@ def _ordered_rim_vertices(
     return rim, theta
 
 
-def test_mesh3d_c09_dome_fractions_and_warnings(tmp_path: Path) -> None:
-    pytest.importorskip("OCP")
+def test_mesh3d_c09_dome_fractions_and_warnings(c09_dome_mesh3d_module) -> None:
     from boxrad.config import Config
     from boxrad.geom.geometry import build_geometry
     from boxrad.validation import step_fixtures as fx
 
+    tmp_path, cfg0, geom0 = c09_dome_mesh3d_module
     a = 0.025
-    cfg, geom, derived, fr = _fractions_for_dome(tmp_path, 5.0)
+    cfg, geom, derived, fr = _fractions_for_dome(
+        tmp_path, 5.0, cfg=cfg0, geom=geom0
+    )
     rd = geom.radiators[0]
     sum_a = float(np.sum(fr.radiator_a[0]))
     rim_a = float(rd.outline.area)
@@ -862,23 +991,20 @@ def test_mesh3d_partial_skin_raises(tmp_path: Path) -> None:
             )
 
 
-def test_mesh3d_dome_radiator_weights_nonnegative(tmp_path: Path) -> None:
-    pytest.importorskip("OCP")
-    _, _, _, fr = _fractions_for_dome(tmp_path, 5.0)
+def test_mesh3d_dome_radiator_weights_nonnegative(c09_dome_mesh3d_module) -> None:
+    tmp_path, cfg, geom = c09_dome_mesh3d_module
+    _, _, _, fr = _fractions_for_dome(tmp_path, 5.0, cfg=cfg, geom=geom)
     areas = fr.radiator_a[0]
     assert np.all(areas >= -1e-15)
 
 
-def test_mesh3d_dome_dry_run_report(tmp_path: Path) -> None:
-    pytest.importorskip("OCP")
+def test_mesh3d_dome_dry_run_report(c09_dome_mesh3d_module) -> None:
     import json
 
     from boxrad.config import Config
     from boxrad.report import geom_report
-    from boxrad.validation import step_fixtures as fx
 
-    p = tmp_path / "c09_dome.step"
-    fx.c09_dome(p)
+    tmp_path, _, _ = c09_dome_mesh3d_module
     cfg_path = tmp_path / "run.json"
     cfg_path.write_text(json.dumps(_dome_step_cfg("c09_dome.step")), encoding="utf-8")
     cfg = Config.from_file(cfg_path)
