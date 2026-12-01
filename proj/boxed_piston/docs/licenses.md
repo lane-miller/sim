@@ -16,7 +16,7 @@ Verified: **2026-11-21**.
 | Package | Role | Extra | Version verified | License | Source URL | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
 | numpy | Core numerics | (base) | 2.4.6 | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 | https://pypi.org/project/numpy/ | |
-| scipy | Core numerics | (base) | 1.17.1 | BSD-3-Clause | https://pypi.org/project/scipy/ | |
+| scipy | Core numerics; ``scipy.spatial.Delaunay`` (Qhull, bundled with scipy, permissive) in the BEM validation mesher | (base) | 1.17.1 | BSD-3-Clause | https://pypi.org/project/scipy/ | Qhull via SciPy for flat-patch imprint remeshing in ``boxrad/post/bem_ref.py`` |
 | numba | JIT kernels | (base) | 0.65.1 | BSD-2-Clause | https://pypi.org/project/numba/ | Pulls llvmlite |
 | llvmlite | LLVM bindings (via numba) | (base, transitive) | 0.47.0 | BSD-2-Clause AND Apache-2.0 WITH LLVM-exception | https://pypi.org/project/llvmlite/ | |
 | h5py | HDF5 I/O | (base) | 3.16.0 | BSD-3-Clause | https://pypi.org/project/h5py/ | |

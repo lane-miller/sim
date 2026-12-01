@@ -1278,6 +1278,7 @@ def from_step(
     *,
     config_dir: Path | None = None,
     tol: float = 1e-5,
+    outline_deflection_m: float | None = None,
 ):
     from boxrad.geom.geometry import Geometry, resolve_geometry_config_dir, seating_check
 
@@ -1301,7 +1302,8 @@ def from_step(
     deflection_m = step.deflection_m
     if deflection_m is None:
         deflection_m = min(1e-4, h_nom / 50.0)
-    outline_deflection_m = h_nom / 100.0
+    if outline_deflection_m is None:
+        outline_deflection_m = h_nom / 100.0
 
     R, t, exact_perm, T, T_inv = placement_matrices(step)
     model = read_step(step_path, deflection_m=deflection_m)

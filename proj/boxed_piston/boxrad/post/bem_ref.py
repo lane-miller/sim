@@ -16,16 +16,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
-import bempp_cl.api as bempp
 import numpy as np
-from bempp_cl.api.linalg import gmres as bempp_gmres
 from scipy.sparse.linalg import gmres as scipy_gmres
 
+from boxrad.config import Config
+from boxrad.geom.geometry import Geometry, RadiatorGeom, build_geometry, from_parametric
 RADIATOR_TAG = 1
 BOX_TAG = 2
 _DENSE_MAX_GB = 3.0
 _GMRES_RTOL = 1e-5
 _DEFAULT_EPW = 12
+_DEFAULT_BEM_MESH_EPW = 8
 _DEFAULT_H_MAX_M = 0.02
 _F64 = np.float64
 _C128 = np.complex128
@@ -152,8 +153,10 @@ def _vertices_on_sphere(verts: Sequence[np.ndarray], r: float) -> list[np.ndarra
     return [v / (np.linalg.norm(v) + 1e-300) * float(r) for v in verts]
 
 
-def icosphere(r: float, h: float) -> bempp.Grid:
+def icosphere(r: float, h: float) -> object:
     """Closed sphere surface: regular icosahedron with midpoint subdivision to edge length ≤ *h*."""
+    import bempp_cl.api as bempp
+
     r = float(r)
     h = float(h)
     if r <= 0.0 or h <= 0.0:
@@ -207,7 +210,7 @@ class BoxMeshCache:
     """Reuse :func:`box_mesh` grids keyed by rounded (*h_target*, *h_rad*) (m)."""
 
     def __init__(self) -> None:
-        self._grids: dict[tuple[float, float], bempp.Grid] = {}
+        self._grids: dict[tuple[float, float], object] = {}
 
     def get(
         self,
@@ -219,7 +222,7 @@ class BoxMeshCache:
         h_target: float,
         *,
         h_rad: float | None = None,
-    ) -> bempp.Grid:
+    ) -> object:
         rw, rh = float(rad_rect[0]), float(rad_rect[1])
         h_rad_eff = min(rw, rh) / 8.0 if h_rad is None else float(h_rad)
         key = (round(float(h_target), 12), round(h_rad_eff, 12))
@@ -412,7 +415,7 @@ def box_mesh(
     h_target: float,
     *,
     h_rad: float | None = None,
-) -> bempp.Grid:
+) -> object:
     """Structured triangle mesh of a closed box surface (outward normals).
 
     *origin* is the minimum corner (x₀, y₀, z₀); the box is
@@ -421,6 +424,8 @@ def box_mesh(
     centered at the origin in the horizontal plane. Triangles on the radiator
     carry :data:`RADIATOR_TAG`; all others use :data:`BOX_TAG`.
     """
+    import bempp_cl.api as bempp
+
     W, H, D = float(W), float(H), float(D)
     rw, rh = float(rad_rect[0]), float(rad_rect[1])
     ox, oy, oz = (float(origin[0]), float(origin[1]), float(origin[2]))
@@ -554,6 +559,8 @@ class NeumannBmResult:
         *q* is ∂p/∂n in bempp's e^{−iωt} form (set in :func:`solve_neumann_bm`).
         Do not use on the boundary; use :meth:`surface_pressure_at` there instead.
         """
+        import bempp_cl.api as bempp
+
         pts = np.asarray(points, dtype=_F64)
         if pts.ndim != 2 or pts.shape[1] != 3:
             raise ValueError("points must have shape (N, 3)")
@@ -579,7 +586,7 @@ class NeumannBmResult:
 
 
 def solve_neumann_bm(
-    grid: bempp.Grid,
+    grid: object,
     k: float,
     vn_P0: float,
     rho: float,
@@ -591,6 +598,9 @@ def solve_neumann_bm(
     log_dof: bool = False,
 ) -> NeumannBmResult:
     """Solve exterior Neumann (Burton–Miller): prescribed normal velocity on the radiator."""
+    import bempp_cl.api as bempp
+    from bempp_cl.api.linalg import gmres as bempp_gmres
+
     k = float(k)
     omega = k * c
     space_p = bempp.function_space(grid, "P", 1)
@@ -718,6 +728,404 @@ def pulsating_sphere_H_transfer(r_m: float, a: float, ka: float) -> complex:
 
 
 _DEFAULT_RAD_DIV = 8
+_BEM_FORMULATION_OPS = 1
+
+
+@dataclass(frozen=True)
+class BemMeshData:
+    """Surface mesh for BEM (world frame), with per-triangle radiator metadata."""
+
+    vertices: np.ndarray
+    triangles: np.ndarray
+    radiator_id: np.ndarray
+    w_t: np.ndarray
+    n_tri: int
+    n_dof: int
+    max_aspect_ratio: float
+
+
+def _bbox_tol(vertices: np.ndarray) -> float:
+    lo = np.min(vertices, axis=0)
+    hi = np.max(vertices, axis=0)
+    return 1e-9 * max(float(np.linalg.norm(hi - lo)), 1.0)
+
+
+def _solid_face_centroids(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    v0 = vertices[faces[:, 0]]
+    v1 = vertices[faces[:, 1]]
+    v2 = vertices[faces[:, 2]]
+    return (v0 + v1 + v2) / 3.0
+
+
+def _solid_face_normals(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    v0 = vertices[faces[:, 0]]
+    v1 = vertices[faces[:, 1]]
+    v2 = vertices[faces[:, 2]]
+    n = np.cross(v1 - v0, v2 - v0)
+    ln = np.linalg.norm(n, axis=1, keepdims=True)
+    ln = np.maximum(ln, 1e-30)
+    return n / ln
+
+
+def _match_mesh3d_radiator(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    radiator: RadiatorGeom,
+    tol: float,
+) -> np.ndarray:
+    rad_v = np.asarray(radiator.vertices_world, dtype=_F64)
+    rad_f = np.asarray(radiator.triangles, dtype=np.int64)
+    if rad_f.shape[0] == 0:
+        return np.zeros(faces.shape[0], dtype=bool)
+    rv0 = rad_v[rad_f[:, 0]]
+    rv1 = rad_v[rad_f[:, 1]]
+    rv2 = rad_v[rad_f[:, 2]]
+    r_cent = (rv0 + rv1 + rv2) / 3.0
+    cents = _solid_face_centroids(vertices, faces)
+    hit = np.zeros(faces.shape[0], dtype=bool)
+    for rc in r_cent:
+        d = np.linalg.norm(cents - rc, axis=1)
+        j = int(np.argmin(d))
+        if float(d[j]) <= tol:
+            hit[j] = True
+    return hit
+
+
+def _face_neighbors(n_faces: int, faces: np.ndarray) -> list[list[int]]:
+    edge_map: dict[tuple[int, int], list[int]] = {}
+    for fi in range(n_faces):
+        tri = faces[fi]
+        for i in range(3):
+            a = int(tri[i])
+            b = int(tri[(i + 1) % 3])
+            key = (min(a, b), max(a, b))
+            edge_map.setdefault(key, []).append(fi)
+    neighbors = [[] for _ in range(n_faces)]
+    for edge_faces in edge_map.values():
+        if len(edge_faces) == 2:
+            a, b = edge_faces
+            neighbors[a].append(b)
+            neighbors[b].append(a)
+    return neighbors
+
+
+def _strip_polygon_ring(ring: np.ndarray) -> np.ndarray:
+    r = np.asarray(ring, dtype=_F64)
+    if r.shape[0] > 1 and np.allclose(r[0], r[-1]):
+        return r[:-1].copy()
+    return r.copy()
+
+
+def _verify_flat_outline_pose_frame(rd: RadiatorGeom, dist_tol: float) -> None:
+    assert rd.outline is not None
+    outer = np.asarray(rd.outline.outer, dtype=_F64)
+    local3 = np.column_stack((outer, np.zeros(outer.shape[0], dtype=_F64)))
+    world_ring = np.asarray(rd.pose.to_world(local3), dtype=_F64)
+    rv = np.asarray(rd.vertices_world, dtype=_F64)
+    if rv.shape[0] == 0:
+        return
+    limit = max(dist_tol * 100.0, 1e-5)
+    dmax = 0.0
+    for p in world_ring:
+        dmax = max(dmax, float(np.min(np.linalg.norm(rv - p, axis=1))))
+    if dmax > limit:
+        raise ValueError(
+            f"radiator {rd.name!r}: outline coordinates are not in the pose frame "
+            f"(origin = pose.position); max vertex gap {dmax:.6g} m > {limit:.6g} m"
+        )
+
+
+def _mesh3d_face_weights(rd: RadiatorGeom, face_normals: np.ndarray) -> np.ndarray:
+    if rd.motion == "uniform_normal":
+        return np.ones(face_normals.shape[0], dtype=_F64)
+    e_hat = np.asarray(rd.pose.R[:, 2], dtype=_F64)
+    e_hat /= max(float(np.linalg.norm(e_hat)), 1e-30)
+    return np.maximum(np.sum(face_normals * e_hat, axis=1), 0.0)
+
+
+def _face_connected_components(
+    faces: np.ndarray, neighbors: list[list[int]]
+) -> list[np.ndarray]:
+    n_f = faces.shape[0]
+    visited = np.zeros(n_f, dtype=bool)
+    comps: list[np.ndarray] = []
+    for seed in range(n_f):
+        if visited[seed]:
+            continue
+        stack = [seed]
+        comp: list[int] = []
+        visited[seed] = True
+        while stack:
+            fi = stack.pop()
+            comp.append(fi)
+            for nb in neighbors[fi]:
+                if not visited[nb]:
+                    visited[nb] = True
+                    stack.append(nb)
+        comps.append(np.asarray(comp, dtype=np.int64))
+    return comps
+
+
+def _apply_h_gap(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    h_face: np.ndarray,
+    h_gap: float,
+    gap_m: float,
+) -> None:
+    from scipy.spatial import cKDTree
+
+    n_f = faces.shape[0]
+    neighbors = _face_neighbors(n_f, faces)
+    cents = _solid_face_centroids(vertices, faces)
+    for comp in _face_connected_components(faces, neighbors):
+        other_mask = np.ones(n_f, dtype=bool)
+        other_mask[comp] = False
+        other_idx = np.unique(faces[other_mask])
+        if other_idx.size == 0:
+            continue
+        tree = cKDTree(vertices[other_idx])
+        dist, _ = tree.query(cents[comp], k=1)
+        near = dist <= 2.0 * gap_m
+        h_face[comp[near]] = h_gap
+
+
+def bem_geometry(
+    cfg: Config,
+    bem_tol_m: float = 1e-4,
+    *,
+    config_dir: Path | None = None,
+) -> Geometry:
+    """Build a BEM-oriented ``Geometry`` (finer tessellation than default FDTD).
+
+    * **Box** — unchanged (:func:`build_geometry` with default arc tolerance).
+    * **Parametric** — solid arc sagitta and radiator outlines at ``tol=bem_tol_m``
+      via :func:`from_parametric` → :func:`_radiator_geom` (FDTD default ``tol=1e-5``).
+    * **STEP** — part ``deflection_m=bem_tol_m``; radiator ``outline_deflection_m=bem_tol_m``
+      via :func:`from_step` (FDTD keeps ``outline_deflection_m=h_nom/100``).
+    """
+    from dataclasses import replace
+
+    from boxrad.geom.geometry import resolve_geometry_config_dir, seating_check
+    from boxrad.geom.step_geometry import from_step
+    from boxrad.geomconfig import StepPartSpec
+
+    config_dir = resolve_geometry_config_dir(cfg, config_dir)
+    tag = cfg.geometry
+    if tag == "box":
+        geom = build_geometry(cfg, config_dir=config_dir)
+        assert geom is not None
+        return geom
+    if tag == "parametric":
+        geom = from_parametric(cfg, tol=bem_tol_m)
+        for rd in geom.radiators:
+            seating_check(geom, rd)
+        return geom
+    if tag == "step":
+        spec = cfg.geometry_spec
+        if spec is None:
+            raise ValueError("missing geometry_spec")
+        parts = tuple(
+            replace(p, deflection_m=bem_tol_m) if isinstance(p, StepPartSpec) else p
+            for p in spec.parts
+        )
+        cfg_bem = replace(cfg, geometry_spec=replace(spec, parts=parts))
+        geom = from_step(
+            cfg_bem,
+            config_dir=config_dir,
+            tol=bem_tol_m,
+            outline_deflection_m=bem_tol_m,
+        )
+        h_nom = float(geom.provenance.get("h_nominal_m", 0.0) or 0.0)
+        for rd in geom.radiators:
+            if rd.kind == "mesh3d":
+                eps = (h_nom if h_nom and h_nom > 0 else 1e-4) / 20.0
+                seating_check(geom, rd, eps=eps)
+            else:
+                seating_check(geom, rd)
+        return geom
+    raise ValueError(f"bem_geometry: unsupported geometry {tag!r}")
+
+
+def mesh_max_aspect_ratio(vertices: np.ndarray, faces: np.ndarray) -> float:
+    from boxrad.geom import mesh as gmesh
+
+    worst = 1.0
+    for tri in faces:
+        longest, _, shortest = gmesh._triangle_edges_max_min(vertices, tri)
+        worst = max(worst, longest / max(shortest, 1e-30))
+    return float(worst)
+
+
+def mesh_from_geometry(
+    geom: Geometry,
+    f: float,
+    *,
+    epw: float = _DEFAULT_BEM_MESH_EPW,
+    h_max: float = _DEFAULT_H_MAX_M,
+    h_rad: float = 0.005,
+    h_gap: float | None = None,
+    gap_m: float | None = None,
+    c: float = 343.0,
+) -> BemMeshData:
+    """Build a closed BEM surface mesh from ``geom`` via :func:`bem_mesher.remesh_for_bem`."""
+    from boxrad.post.bem_mesher import FlatRadiator, Mesh3dRadiator, remesh_for_bem
+
+    h_target = h_target_from_frequency(f, c, epw=epw, h_max=h_max)
+    v = np.asarray(geom.solid.vertices, dtype=_F64)
+    f_arr = np.asarray(geom.solid.faces, dtype=np.int64)
+    tol = _bbox_tol(v)
+    radiators: list[FlatRadiator | Mesh3dRadiator] = []
+    normals = _solid_face_normals(v, f_arr)
+    for rd in geom.radiators:
+        if rd.kind == "flat":
+            if rd.outline is None:
+                raise ValueError(f"radiator {rd.name!r} missing outline")
+            _verify_flat_outline_pose_frame(rd, tol)
+            outer = _strip_polygon_ring(np.asarray(rd.outline.outer, dtype=_F64))
+            holes = [
+                _strip_polygon_ring(np.asarray(h, dtype=_F64)) for h in rd.outline.holes
+            ]
+            radiators.append(
+                FlatRadiator(
+                    origin=np.asarray(rd.pose.position, dtype=_F64),
+                    R=np.asarray(rd.pose.R, dtype=_F64),
+                    outer=outer,
+                    holes=holes,
+                    weight=1.0,
+                )
+            )
+        elif rd.kind == "mesh3d":
+            hit = _match_mesh3d_radiator(v, f_arr, rd, tol)
+            faces = np.flatnonzero(hit).astype(np.int64)
+            if faces.size == 0:
+                raise ValueError(f"no solid faces matched mesh3d radiator {rd.name!r}")
+            weights = _mesh3d_face_weights(rd, normals[faces])
+            radiators.append(Mesh3dRadiator(faces=faces, weights=weights))
+        else:
+            raise ValueError(f"unsupported radiator kind {rd.kind!r} on {rd.name!r}")
+
+    n_f = int(f_arr.shape[0])
+    h_face = np.full(n_f, h_target, dtype=_F64)
+    if h_gap is not None:
+        if gap_m is None:
+            raise ValueError("mesh_from_geometry: h_gap requires gap_m")
+        _apply_h_gap(v, f_arr, h_face, float(h_gap), float(gap_m))
+
+    meshed = remesh_for_bem(v, f_arr, radiators, h_face, float(h_rad))
+    tri = np.asarray(meshed.faces, dtype=np.int64)
+    return BemMeshData(
+        vertices=np.asarray(meshed.vertices, dtype=_F64),
+        triangles=tri,
+        radiator_id=np.asarray(meshed.radiator_id, dtype=np.int32),
+        w_t=np.asarray(meshed.w_t, dtype=_F64),
+        n_tri=int(tri.shape[0]),
+        n_dof=int(meshed.vertices.shape[0]),
+        max_aspect_ratio=mesh_max_aspect_ratio(meshed.vertices, tri),
+    )
+
+
+def _triangle_area(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    v0 = vertices[faces[:, 0]]
+    v1 = vertices[faces[:, 1]]
+    v2 = vertices[faces[:, 2]]
+    return 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
+
+
+def memory_estimate(mesh: BemMeshData) -> int:
+    """Dense Burton–Miller assembly budget: ``n_ops · n_dof² · 16`` bytes."""
+    return _BEM_FORMULATION_OPS * int(mesh.n_dof) ** 2 * 16
+
+
+def bem_mesh_to_grid(mesh: BemMeshData) -> object:
+    import bempp_cl.api as bempp
+
+    verts = np.asarray(mesh.vertices, dtype=_F64).T
+    elems = np.asarray(mesh.triangles, dtype=np.int32).T
+    tags = np.where(mesh.radiator_id > 0, RADIATOR_TAG, BOX_TAG).astype(np.int32)
+    return bempp.Grid(verts, elems, domain_indices=tags)
+
+
+def solve(
+    bem_mesh: BemMeshData,
+    f_hz: float,
+    *,
+    rho: float,
+    c: float,
+    vn_P0: float = 1.0,
+    rtol: float = _GMRES_RTOL,
+) -> NeumannBmResult:
+    """Solve exterior Neumann BEM at ``f_hz`` with per-triangle ``w_t`` on radiators."""
+    import bempp_cl.api as bempp
+
+    k = 2.0 * math.pi * float(f_hz) / float(c)
+    omega = k * float(c)
+    grid = bem_mesh_to_grid(bem_mesh)
+    space_p = bempp.function_space(grid, "P", 1)
+    space_q = bempp.function_space(grid, "DP", 0)
+    n_elem = grid.number_of_elements
+    neumann_coeffs = np.zeros(n_elem, dtype=_C128)
+    rad_mask = bem_mesh.radiator_id > 0
+    neumann_coeffs[rad_mask] = (
+        1j * omega * float(rho) * float(vn_P0) * bem_mesh.w_t[rad_mask]
+    )
+    neumann_fun = bempp.GridFunction(space_q, coefficients=neumann_coeffs)
+    id_pp = bempp.operators.boundary.sparse.identity(space_p, space_p, space_p)
+    id_qp = bempp.operators.boundary.sparse.identity(space_q, space_p, space_p)
+    n_dofs = space_p.global_dof_count
+    dense_gb = _estimate_dense_gb(n_dofs)
+    if dense_gb > _DENSE_MAX_GB:
+        raise RuntimeError(
+            f"BEM dense matrix estimate {dense_gb:.2f} GB exceeds {_DENSE_MAX_GB} GB limit"
+        )
+    alpha = 1j / k
+    slp = bempp.operators.boundary.helmholtz.single_layer(space_q, space_p, space_p, k)
+    dlp = bempp.operators.boundary.helmholtz.double_layer(space_p, space_p, space_p, k)
+    adlp = bempp.operators.boundary.helmholtz.adjoint_double_layer(space_q, space_p, space_p, k)
+    hyp = bempp.operators.boundary.helmholtz.hypersingular(space_p, space_p, space_p, k)
+    lhs = 0.5 * id_pp - dlp + alpha * hyp
+    rhs_op = -slp - alpha * (adlp + 0.5 * id_qp)
+    t_asm = time.perf_counter()
+    lhs_w = lhs.weak_form()
+    rhs_proj = (rhs_op * neumann_fun).projections(lhs.dual_to_range)
+    assemble_s = time.perf_counter() - t_asm
+    gmres_iters = 0
+
+    def _iter_cb(_: object) -> None:
+        nonlocal gmres_iters
+        gmres_iters += 1
+
+    t_slv = time.perf_counter()
+    x, info = scipy_gmres(
+        lhs_w,
+        rhs_proj,
+        rtol=rtol,
+        callback=_iter_cb,
+        callback_type="legacy",
+    )
+    solve_s = time.perf_counter() - t_slv
+    if info != 0:
+        raise RuntimeError(f"GMRES did not converge (info={info})")
+    p_gf = bempp.GridFunction(space_p, coefficients=x)
+    stats = BmSolveStats(
+        n_dofs=n_dofs,
+        assemble_s=assemble_s,
+        solve_s=solve_s,
+        gmres_iters=gmres_iters,
+        dense_gb=dense_gb,
+    )
+    return NeumannBmResult(
+        grid=grid,
+        space_p=space_p,
+        space_q=space_q,
+        p_gf=p_gf,
+        neumann_fun=neumann_fun,
+        k=k,
+        rho=float(rho),
+        c=float(c),
+        vn_P0=float(vn_P0),
+        stats=stats,
+    )
 
 
 def c09_geometry_signature(

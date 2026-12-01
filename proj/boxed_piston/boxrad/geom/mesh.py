@@ -523,6 +523,18 @@ def ray_mesh_nearest(
     )
 
 
+def _triangle_edges_max_min(vertices: np.ndarray, tri: np.ndarray) -> tuple[float, int, float]:
+    """Longest edge length, its local index (0–2), and shortest edge length."""
+    i0, i1, i2 = int(tri[0]), int(tri[1]), int(tri[2])
+    v0, v1, v2 = vertices[i0], vertices[i1], vertices[i2]
+    d01 = float(np.linalg.norm(v1 - v0))
+    d12 = float(np.linalg.norm(v2 - v1))
+    d20 = float(np.linalg.norm(v0 - v2))
+    edges = (d01, d12, d20)
+    idx = int(np.argmax(edges))
+    return edges[idx], idx, float(min(edges))
+
+
 def mesh_intersection_volume(a: TriMesh, b: TriMesh) -> float:
     """Intersection volume of two closed meshes (manifold3d, float64)."""
     try:
