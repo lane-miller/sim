@@ -23,7 +23,10 @@ Method
 5. Interior points: an equilateral lattice at 0.85 h (0.85 h_rad inside
    radiators), dropped near constraints and inside diametral circles.
 6. scipy.spatial.Delaunay per patch (Qhull, permissive license); triangles whose
-   centroid is outside the patch domain are discarded.
+   centroid is outside the patch domain are discarded. Zero-area triangles from
+   collinear points are repaired; if that fails on a boundary-only patch (no
+   interior points, no ring, one loop; e.g. a narrow strip), greedy ear
+   clipping is used instead.
 
 A patch with every edge <= its target, no split chains and no radiator ring is
 kept unchanged (curved CAD facets already under target).
@@ -503,10 +506,18 @@ def remesh_for_bem(V, F, radiators, h_face, h_rad):
                 keep[sl] &= np.all(dm > r[None] * 1.05, axis=1)
             cand = cand[keep]
         P = np.vstack((p2, cand)) if len(cand) else p2
-        tri = Delaunay(P).simplices
-        tri = _fix_collinear(P, tri)
-        cen = P[tri].mean(axis=1)
-        tri = tri[_points_in_rings(cen, bnd)]
+        try:
+            tri = Delaunay(P).simplices
+            tri = _fix_collinear(P, tri)
+            cen = P[tri].mean(axis=1)
+            tri = tri[_points_in_rings(cen, bnd)]
+        except RuntimeError:
+            # Qhull's forced triangulation can emit unrepairable zero-area
+            # chains on exactly rectangular point sets; a boundary-only patch
+            # (e.g. a narrow strip) falls back to quality-greedy ear clipping
+            if len(cand) or rings[pid] or len(loops[pid]) != 1:
+                raise
+            tri = _ear_clip(P)
         # constraint check (Gabriel / convex hull guarantees it)
         E = set()
         for t in tri:
@@ -556,40 +567,116 @@ def remesh_for_bem(V, F, radiators, h_face, h_rad):
     return BemMesh(Vo, Fo, np.concatenate(out_r), np.concatenate(out_w), n_rem, n_p)
 
 
+def _ear_clip(P):
+    """Triangulate a simple polygon given by all points P (in boundary order).
+
+    Greedy: at each step clip the valid ear (strictly convex, no other remaining
+    vertex inside or on it) whose triangle has the largest minimum angle.
+    Collinear vertices are never ears, so no zero-area triangle is produced.
+    """
+    n = len(P)
+    idx = list(range(n))
+    if _signed_area_2d(P) < 0:
+        idx.reverse()
+    scale = float(np.ptp(P, axis=0).max()) ** 2
+    eps = 1e-14 * scale
+    out = []
+
+    def cross(a, b, c):
+        return (P[b, 0] - P[a, 0]) * (P[c, 1] - P[a, 1]) - (P[b, 1] - P[a, 1]) * (P[c, 0] - P[a, 0])
+
+    def min_angle(a, b, c):
+        A, B, C = P[a], P[b], P[c]
+        la, lb, lc = np.linalg.norm(B - C), np.linalg.norm(C - A), np.linalg.norm(A - B)
+        ang = []
+        for x, y, z in ((la, lb, lc), (lb, lc, la), (lc, la, lb)):
+            ang.append(np.arccos(np.clip((y * y + z * z - x * x) / (2 * y * z), -1, 1)))
+        return min(ang)
+
+    while len(idx) > 3:
+        m = len(idx)
+        best, best_q = None, -1.0
+        for k in range(m):
+            a, b, c = idx[k - 1], idx[k], idx[(k + 1) % m]
+            if cross(a, b, c) <= eps:
+                continue
+            ok = True
+            for j in idx:
+                if j in (a, b, c):
+                    continue
+                if (cross(a, b, j) >= -eps and cross(b, c, j) >= -eps
+                        and cross(c, a, j) >= -eps):
+                    ok = False
+                    break
+            if not ok:
+                continue
+            q = min_angle(a, b, c)
+            if q > best_q:
+                best, best_q = k, q
+        if best is None:
+            raise RuntimeError("ear clipping found no valid ear (degenerate polygon)")
+        a, b, c = idx[best - 1], idx[best], idx[(best + 1) % m]
+        out.append((a, b, c))
+        idx.pop(best)
+    a, b, c = idx
+    if cross(a, b, c) <= eps:
+        raise RuntimeError("ear clipping left a degenerate final triangle")
+    out.append((a, b, c))
+    return np.array(out, dtype=np.int64)
+
+
 def _fix_collinear(P, tri):
-    """Remove zero-area triangles (a, m, b) with m on segment ab, which Qhull can
-    emit for collinear points on the convex hull: the neighbor (a, b, x) across
-    ab is replaced by (a, m, x) and (m, b, x). Repeats until none remain."""
+    """Remove zero-area triangles that Qhull's forced triangulation can emit for
+    collinear points (chains along subdivided straight boundary segments).
+
+    A flat triangle (a, m, b) with m between a and b is resolved against its
+    neighbor (a, b, x) across the long edge ab: both are replaced by (a, m, x)
+    and (m, b, x). If that neighbor is itself flat, the flat is deferred until
+    the neighbor has been resolved (chains resolve from the outside in). A flat
+    whose long edge ab has no neighbor lies on the hull and is dropped.
+    """
     tri = [tuple(int(v) for v in t) for t in tri]
     scale = float(np.ptp(P, axis=0).max()) ** 2
-    for _ in range(100000):
-        bad = None
-        for k, (i, j, l) in enumerate(tri):
-            a2 = (P[j, 0] - P[i, 0]) * (P[l, 1] - P[i, 1]) - (P[j, 1] - P[i, 1]) * (P[l, 0] - P[i, 0])
-            if abs(a2) <= 1e-14 * scale:
-                bad = k
-                break
-        if bad is None:
-            return np.array(tri, dtype=np.int64)
-        t = tri.pop(bad)
-        # middle vertex = the one between the other two
+
+    def is_flat(t):
+        i, j, l = t
+        a2 = (P[j, 0] - P[i, 0]) * (P[l, 1] - P[i, 1]) - (P[j, 1] - P[i, 1]) * (P[l, 0] - P[i, 0])
+        return abs(a2) <= 1e-14 * scale
+
+    def split_long(t):
         for m in range(3):
             a, mm, b = t[(m + 1) % 3], t[m], t[(m + 2) % 3]
             d_ab = np.linalg.norm(P[b] - P[a])
             if abs(np.linalg.norm(P[mm] - P[a]) + np.linalg.norm(P[b] - P[mm]) - d_ab) <= 1e-12 * d_ab:
-                break
-        else:
-            raise RuntimeError("degenerate Delaunay triangle without a middle vertex")
-        nb = [k for k, q in enumerate(tri) if a in q and b in q]
-        if not nb:
-            continue  # ab on the hull: the flat triangle simply goes away
-        if len(nb) > 1:
-            raise RuntimeError("collinear fix: edge with more than one neighbor")
-        q = tri.pop(nb[0])
-        x = [v for v in q if v not in (a, b)][0]
-        tri += [(a, mm, x), (mm, b, x)]
-    raise RuntimeError("collinear fix did not converge")
+                return a, mm, b
+        raise RuntimeError("degenerate Delaunay triangle without a middle vertex")
 
+    for _ in range(10 * len(tri) + 10):
+        flats = [k for k, t in enumerate(tri) if is_flat(t)]
+        if not flats:
+            return np.array(tri, dtype=np.int64)
+        progressed = False
+        for k in flats:
+            t = tri[k]
+            a, mm, b = split_long(t)
+            nb = [q for q, u in enumerate(tri) if q != k and a in u and b in u]
+            if len(nb) > 1:
+                raise RuntimeError("collinear fix: edge with more than one neighbor")
+            if nb and is_flat(tri[nb[0]]):
+                continue  # resolve the neighbor first
+            if not nb:
+                tri.pop(k)
+            else:
+                q = nb[0]
+                x = [v for v in tri[q] if v not in (a, b)][0]
+                for idx in sorted((k, q), reverse=True):
+                    tri.pop(idx)
+                tri += [(a, mm, x), (mm, b, x)]
+            progressed = True
+            break
+        if not progressed:
+            raise RuntimeError("collinear fix: only mutually dependent flat triangles remain")
+    raise RuntimeError("collinear fix did not converge")
 
 def _signed_tri_2d(P, tri):
     a, b, c = P[tri[:, 0]], P[tri[:, 1]], P[tri[:, 2]]

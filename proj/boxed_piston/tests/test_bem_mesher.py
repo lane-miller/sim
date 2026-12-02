@@ -216,3 +216,37 @@ def test_pole_fan_sphere_cap_refined_without_gabriel_cascade():
     E = res.vertices[res.faces[res.radiator_id == 1]]
     assert np.linalg.norm(E - np.roll(E, -1, axis=1), axis=2).max() <= H_RAD * (1 + 1e-9)
     assert res.n_remeshed_patches < 0.2 * res.n_patches
+
+
+def test_c14_bem_tessellation_thin_annulus_and_strips():
+    # Regression: bem_geometry-like tessellation (0.25 mm sag -> 32-gon), radiator
+    # r = 0.049 in a cap of inscribed radius 0.04976 (0.76 mm annulus): Qhull
+    # emitted chains of flat triangles; strips 0.5 m x 10 mm have no interior points.
+    nc = _n_seg_for_tol(0.05, 2.5e-4)
+    V, F = _cylinder(0.05, 0.5, nc)
+    nr = _n_seg_for_tol(0.049, 5e-5)
+    rad = FlatRadiator(origin=np.array([0, 0, 0.25]), R=np.eye(3), outer=_circle_ring(0.049, nr))
+    for h in (0.02, H):
+        res = remesh_for_bem(V, F, [rad], h, H_RAD)
+        ok, msg = check_closed(res.vertices, res.faces)
+        assert ok, msg
+        A1 = _areas(res.vertices, res.faces)
+        assert abs(A1.sum() - _areas(V, F).sum()) <= 1e-12 * _areas(V, F).sum()
+        a = A1[res.radiator_id == 1].sum()
+        assert abs(a - _ngon_area(0.049, nr)) <= 1e-12 * a
+        assert np.all(A1 > 0)
+        _, amax, _ = edge_stats(res.vertices, res.faces)
+        assert amax <= 25.0
+
+
+def test_boundary_only_strip_patches_ear_clipped():
+    V, F = _box([-0.25, -0.005, -0.005], [0.25, 0.005, 0.005])
+    res = remesh_for_bem(V, F, [], 0.02, 0.02)
+    ok, msg = check_closed(res.vertices, res.faces)
+    assert ok, msg
+    A1 = _areas(res.vertices, res.faces)
+    assert np.all(A1 > 1e-12)
+    assert abs(A1.sum() - _areas(V, F).sum()) <= 1e-12 * _areas(V, F).sum()
+    lmax, amax, _ = edge_stats(res.vertices, res.faces)
+    assert lmax <= 1.5 * 0.02  # strip cells 20 x 10 mm: diagonal 22.4 mm
+    assert amax <= 5.0
