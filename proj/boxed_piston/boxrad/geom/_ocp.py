@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -590,6 +591,18 @@ def clip_z_ge(shape, z0: float, *, extent: float = 1e5):
     return common(shape, slab)
 
 
+def clip_z_le(shape, z0: float, *, extent: float = 1e5):
+    """Keep the portion of ``shape`` with z <= ``z0`` (mm)."""
+    z0 = float(z0)
+    slab = make_box(
+        extent,
+        extent,
+        extent + z0,
+        (-0.5 * extent, -0.5 * extent, -extent),
+    )
+    return common(shape, slab)
+
+
 def unify_same_domain(shape):
     from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
 
@@ -830,3 +843,66 @@ def compound(shapes):
     for shp in shapes:
         builder.Add(comp, shp)
     return comp
+
+
+def make_edge_line(
+    p0: tuple[float, float, float],
+    p1: tuple[float, float, float],
+):
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+    from OCP.gp import gp_Pnt
+
+    return BRepBuilderAPI_MakeEdge(
+        gp_Pnt(p0[0], p0[1], p0[2]),
+        gp_Pnt(p1[0], p1[1], p1[2]),
+    ).Edge()
+
+
+def make_edge_arc_3pt(
+    p0: tuple[float, float, float],
+    pm: tuple[float, float, float],
+    p1: tuple[float, float, float],
+):
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+    from OCP.GC import GC_MakeArcOfCircle
+    from OCP.gp import gp_Pnt
+
+    arc = GC_MakeArcOfCircle(
+        gp_Pnt(p0[0], p0[1], p0[2]),
+        gp_Pnt(pm[0], pm[1], pm[2]),
+        gp_Pnt(p1[0], p1[1], p1[2]),
+    )
+    return BRepBuilderAPI_MakeEdge(arc.Value()).Edge()
+
+
+def make_wire_from_edges(edges):
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeWire
+
+    mk = BRepBuilderAPI_MakeWire()
+    for ed in edges:
+        mk.Add(ed)
+    return mk.Wire()
+
+
+def make_face_from_wire(wire):
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+
+    return BRepBuilderAPI_MakeFace(wire).Face()
+
+
+def make_revol(
+    face,
+    origin: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    axis: tuple[float, float, float] = (0.0, 0.0, 1.0),
+    angle_rad: float | None = None,
+):
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeRevol
+    from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt
+
+    if angle_rad is None:
+        angle_rad = 2.0 * math.pi
+    ax = gp_Ax1(
+        gp_Pnt(origin[0], origin[1], origin[2]),
+        gp_Dir(axis[0], axis[1], axis[2]),
+    )
+    return BRepPrimAPI_MakeRevol(face, ax, float(angle_rad)).Shape()

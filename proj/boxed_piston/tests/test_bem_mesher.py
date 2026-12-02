@@ -60,6 +60,30 @@ def _icosphere(r, levels):
     return r*np.array(V), np.array(F)
 
 
+def _uv_sphere(r, n_lon, n_lat):
+    """Lat-long sphere with pole fans (like a CAD tessellation)."""
+    V = [[0, 0, r]]
+    for i in range(1, n_lat):
+        th = np.pi * i / n_lat
+        for j in range(n_lon):
+            ph = 2 * np.pi * j / n_lon
+            V.append([r*np.sin(th)*np.cos(ph), r*np.sin(th)*np.sin(ph), r*np.cos(th)])
+    V.append([0, 0, -r])
+    V = np.array(V)
+    idx = lambda i, j: 1 + (i - 1) * n_lon + (j % n_lon)
+    F = []
+    for j in range(n_lon):
+        F.append([0, idx(1, j), idx(1, j + 1)])
+    for i in range(1, n_lat - 1):
+        for j in range(n_lon):
+            a, b, c, d = idx(i, j), idx(i, j+1), idx(i+1, j+1), idx(i+1, j)
+            F += [[a, d, c], [a, c, b]]
+    s = len(V) - 1
+    for j in range(n_lon):
+        F.append([s, idx(n_lat - 1, j + 1), idx(n_lat - 1, j)])
+    return V, np.array(F)
+
+
 H = 0.0143  # 343/3000/8
 H_RAD = 0.005
 
@@ -179,3 +203,16 @@ def test_open_mesh_raises():
     V, F = _box([0, 0, 0], [1, 1, 1])
     with pytest.raises(ValueError, match="not closed"):
         remesh_for_bem(V, F[:-1], [], 0.5, 0.5)
+
+
+def test_pole_fan_sphere_cap_refined_without_gabriel_cascade():
+    # CAD-like lat-long sphere: thin pole-fan triangles under the cap.
+    V, F = _uv_sphere(0.1, 72, 36)
+    c = V[F].mean(axis=1)
+    th = np.arccos(c[:, 2] / np.linalg.norm(c, axis=1))
+    cap = np.flatnonzero(th < np.deg2rad(15))
+    res = remesh_for_bem(V, F, [Mesh3dRadiator(faces=cap, weights=np.ones(len(cap)))], H, H_RAD)
+    _check(V, F, res, [_areas(V, F[cap]).sum()], aspect_max=15.0)
+    E = res.vertices[res.faces[res.radiator_id == 1]]
+    assert np.linalg.norm(E - np.roll(E, -1, axis=1), axis=2).max() <= H_RAD * (1 + 1e-9)
+    assert res.n_remeshed_patches < 0.2 * res.n_patches

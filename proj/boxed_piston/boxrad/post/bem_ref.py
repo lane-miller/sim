@@ -8,16 +8,18 @@ before any comparison with FDTD or published references.
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import math
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Literal, Sequence
 
 import numpy as np
-from scipy.sparse.linalg import gmres as scipy_gmres
+from scipy.sparse.linalg import LinearOperator, gmres as scipy_gmres
 
 from boxrad.config import Config
 from boxrad.geom.geometry import Geometry, RadiatorGeom, build_geometry, from_parametric
@@ -30,6 +32,93 @@ _DEFAULT_BEM_MESH_EPW = 8
 _DEFAULT_H_MAX_M = 0.02
 _F64 = np.float64
 _C128 = np.complex128
+_C64 = np.complex64
+BemPrecision = Literal["double", "single"]
+_NUMBA_THREAD_INFO_PRINTED = False
+
+
+def _check_bem_precision(precision: BemPrecision | str) -> BemPrecision:
+    p = str(precision)
+    if p not in ("double", "single"):
+        raise ValueError(f"precision must be 'double' or 'single', got {precision!r}")
+    return p  # type: ignore[return-value]
+
+
+def _bem_complex_dtype(precision: BemPrecision) -> type[np.complexfloating]:
+    return np.complex64 if precision == "single" else np.complex128
+
+
+def print_bem_numba_threading() -> None:
+    """Print numba thread count/layer and CPU count once per process (no env mutation)."""
+    global _NUMBA_THREAD_INFO_PRINTED
+    if _NUMBA_THREAD_INFO_PRINTED:
+        return
+    _NUMBA_THREAD_INFO_PRINTED = True
+    try:
+        import numba
+        from numba import njit, prange
+
+        @njit(parallel=True)
+        def _warm_parallel() -> float:
+            total = 0.0
+            for i in prange(8):
+                total += float(i)
+            return total
+
+        _ = _warm_parallel()
+        n_threads = int(numba.get_num_threads())
+        layer = str(numba.threading_layer())
+    except Exception as exc:  # noqa: BLE001 — diagnostic only
+        n_threads = None
+        layer = f"unavailable ({exc})"
+    cpu = os.cpu_count()
+    print(
+        f"BEM assembly: numba.get_num_threads()={n_threads}  "
+        f"numba.threading_layer()={layer!r}  os.cpu_count()={cpu}",
+        flush=True,
+    )
+    env_numba = os.environ.get("NUMBA_NUM_THREADS")
+    env_omp = os.environ.get("OMP_NUM_THREADS")
+    env_layer = os.environ.get("NUMBA_THREADING_LAYER")
+    if n_threads == 1:
+        print(
+            "  Note: numba parallel kernels ran single-threaded. "
+            f"NUMBA_NUM_THREADS={env_numba!r}  NUMBA_THREADING_LAYER={env_layer!r}  "
+            f"OMP_NUM_THREADS={env_omp!r}. "
+            "The default 'workqueue' layer does not use multiple threads; set "
+            "NUMBA_THREADING_LAYER=omp or tbb (install tbb) and NUMBA_NUM_THREADS to the "
+            "desired count before starting Python. OMP_NUM_THREADS also affects the OpenMP "
+            "layer. bempp-cl does not set these in library code.",
+            flush=True,
+        )
+
+
+def _dense_add_operator(
+    op: object,
+    lhs: np.ndarray,
+    scale: complex,
+) -> None:
+    """Assemble one operator weak form into *lhs* in place, then release *op*."""
+    weak = op.weak_form()  # type: ignore[attr-defined]
+    block = np.asarray(weak.to_dense(), dtype=lhs.dtype)  # type: ignore[attr-defined]
+    lhs += np.complex128(scale).astype(lhs.dtype) * block
+    del op, weak, block
+    gc.collect()
+
+
+def _rhs_add_operator(
+    op: object,
+    neumann_fun: object,
+    dual_space: object,
+    rhs: np.ndarray,
+    scale: complex,
+) -> None:
+    """Apply one boundary operator to Neumann data and accumulate dual projections."""
+    gf = op * neumann_fun  # type: ignore[operator]
+    proj = np.asarray(gf.projections(dual_space), dtype=rhs.dtype).ravel()  # type: ignore[attr-defined]
+    rhs += np.complex128(scale).astype(rhs.dtype) * proj
+    del op, gf, proj
+    gc.collect()
 
 
 def h_target_from_frequency(
@@ -767,30 +856,6 @@ def _solid_face_normals(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
     return n / ln
 
 
-def _match_mesh3d_radiator(
-    vertices: np.ndarray,
-    faces: np.ndarray,
-    radiator: RadiatorGeom,
-    tol: float,
-) -> np.ndarray:
-    rad_v = np.asarray(radiator.vertices_world, dtype=_F64)
-    rad_f = np.asarray(radiator.triangles, dtype=np.int64)
-    if rad_f.shape[0] == 0:
-        return np.zeros(faces.shape[0], dtype=bool)
-    rv0 = rad_v[rad_f[:, 0]]
-    rv1 = rad_v[rad_f[:, 1]]
-    rv2 = rad_v[rad_f[:, 2]]
-    r_cent = (rv0 + rv1 + rv2) / 3.0
-    cents = _solid_face_centroids(vertices, faces)
-    hit = np.zeros(faces.shape[0], dtype=bool)
-    for rc in r_cent:
-        d = np.linalg.norm(cents - rc, axis=1)
-        j = int(np.argmin(d))
-        if float(d[j]) <= tol:
-            hit[j] = True
-    return hit
-
-
 def _face_neighbors(n_faces: int, faces: np.ndarray) -> list[list[int]]:
     edge_map: dict[tuple[int, int], list[int]] = {}
     for fi in range(n_faces):
@@ -892,17 +957,20 @@ def _apply_h_gap(
 
 def bem_geometry(
     cfg: Config,
-    bem_tol_m: float = 1e-4,
+    bem_tol_m: float = 2.5e-4,
+    bem_angular_deg: float = 10.0,
+    outline_tol_m: float = 5e-5,
     *,
     config_dir: Path | None = None,
 ) -> Geometry:
     """Build a BEM-oriented ``Geometry`` (finer tessellation than default FDTD).
 
     * **Box** — unchanged (:func:`build_geometry` with default arc tolerance).
-    * **Parametric** — solid arc sagitta and radiator outlines at ``tol=bem_tol_m``
-      via :func:`from_parametric` → :func:`_radiator_geom` (FDTD default ``tol=1e-5``).
-    * **STEP** — part ``deflection_m=bem_tol_m``; radiator ``outline_deflection_m=bem_tol_m``
-      via :func:`from_step` (FDTD keeps ``outline_deflection_m=h_nom/100``).
+    * **Parametric** — primitive arc sagitta ``bem_tol_m``; flat radiator outlines
+      ``outline_tol_m`` via :func:`from_parametric` (FDTD default ``tol=1e-5``, outline 1e-6).
+    * **STEP** — solid ``deflection_m=bem_tol_m``, ``angular_deg=bem_angular_deg``;
+      radiator ``outline_deflection_m=outline_tol_m`` via :func:`from_step`
+      (FDTD keeps 5° angular and ``outline_deflection_m=h_nom/100``).
     """
     from dataclasses import replace
 
@@ -917,9 +985,12 @@ def bem_geometry(
         assert geom is not None
         return geom
     if tag == "parametric":
-        geom = from_parametric(cfg, tol=bem_tol_m)
+        from boxrad.geom.geometry import apply_numerics_test_motion
+
+        geom = from_parametric(cfg, tol=bem_tol_m, outline_tol_m=outline_tol_m)
         for rd in geom.radiators:
             seating_check(geom, rd)
+        apply_numerics_test_motion(cfg, geom)
         return geom
     if tag == "step":
         spec = cfg.geometry_spec
@@ -934,15 +1005,19 @@ def bem_geometry(
             cfg_bem,
             config_dir=config_dir,
             tol=bem_tol_m,
-            outline_deflection_m=bem_tol_m,
+            outline_deflection_m=outline_tol_m,
+            angular_deg=bem_angular_deg,
         )
         h_nom = float(geom.provenance.get("h_nominal_m", 0.0) or 0.0)
+        from boxrad.geom.geometry import apply_numerics_test_motion
+
         for rd in geom.radiators:
             if rd.kind == "mesh3d":
                 eps = (h_nom if h_nom and h_nom > 0 else 1e-4) / 20.0
                 seating_check(geom, rd, eps=eps)
             else:
                 seating_check(geom, rd)
+        apply_numerics_test_motion(cfg, geom)
         return geom
     raise ValueError(f"bem_geometry: unsupported geometry {tag!r}")
 
@@ -996,10 +1071,12 @@ def mesh_from_geometry(
                 )
             )
         elif rd.kind == "mesh3d":
-            hit = _match_mesh3d_radiator(v, f_arr, rd, tol)
-            faces = np.flatnonzero(hit).astype(np.int64)
-            if faces.size == 0:
-                raise ValueError(f"no solid faces matched mesh3d radiator {rd.name!r}")
+            if not rd.solid_face_ids:
+                raise ValueError(
+                    f"mesh3d radiator {rd.name!r} has no solid_face_ids; "
+                    "rebuild geometry with build_geometry/bem_geometry"
+                )
+            faces = np.asarray(rd.solid_face_ids, dtype=np.int64)
             weights = _mesh3d_face_weights(rd, normals[faces])
             radiators.append(Mesh3dRadiator(faces=faces, weights=weights))
         else:
@@ -1032,9 +1109,35 @@ def _triangle_area(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
     return 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
 
 
+def zrad_weighted(bem_mesh: BemMeshData, sol: NeumannBmResult) -> complex:
+    """Dimensionless z from ``w_t A_t``-weighted mean radiator pressure / (ρ c v_n), e^{+jωt}."""
+    p_el = np.asarray(sol.p_gf.evaluate_on_element_centers().ravel(), dtype=_C128)
+    rad = bem_mesh.radiator_id > 0
+    if not np.any(rad):
+        raise RuntimeError("zrad_weighted: no radiator triangles")
+    areas = _triangle_area(bem_mesh.vertices, bem_mesh.triangles)
+    wt = bem_mesh.w_t[rad] * areas[rad]
+    p_mean = np.sum(p_el[rad] * wt) / np.sum(wt)
+    z_raw = p_mean / (sol.rho * sol.c * sol.vn_P0)
+    return complex(to_plus_jwt(z_raw).item())
+
+
+def bem_radiator_s_eff(bem_mesh: BemMeshData) -> float:
+    """Weighted radiating area ``Σ w_t A_t`` on radiator triangles."""
+    rad = bem_mesh.radiator_id > 0
+    areas = _triangle_area(bem_mesh.vertices, bem_mesh.triangles)
+    return float(np.sum(bem_mesh.w_t[rad] * areas[rad]))
+
+
 def memory_estimate(mesh: BemMeshData) -> int:
-    """Dense Burton–Miller assembly budget: ``n_ops · n_dof² · 16`` bytes."""
-    return _BEM_FORMULATION_OPS * int(mesh.n_dof) ** 2 * 16
+    """Measured BEM solve RSS model: ``0.5e9 + 140·n_vertices²`` bytes (double)."""
+    n_v = int(mesh.vertices.shape[0])
+    return int(0.5e9 + 140.0 * n_v**2)
+
+
+def time_estimate_s(mesh: BemMeshData) -> float:
+    """Measured BEM solve wall time: ``125·(n_tri/5120)²`` seconds."""
+    return 125.0 * (int(mesh.n_tri) / 5120.0) ** 2
 
 
 def bem_mesh_to_grid(mesh: BemMeshData) -> object:
@@ -1054,40 +1157,106 @@ def solve(
     c: float,
     vn_P0: float = 1.0,
     rtol: float = _GMRES_RTOL,
+    precision: BemPrecision = "double",
+    log_numba_threads: bool = True,
 ) -> NeumannBmResult:
     """Solve exterior Neumann BEM at ``f_hz`` with per-triangle ``w_t`` on radiators."""
     import bempp_cl.api as bempp
 
+    precision = _check_bem_precision(precision)
+    c_dtype = _bem_complex_dtype(precision)
     k = 2.0 * math.pi * float(f_hz) / float(c)
     omega = k * float(c)
     grid = bem_mesh_to_grid(bem_mesh)
     space_p = bempp.function_space(grid, "P", 1)
     space_q = bempp.function_space(grid, "DP", 0)
     n_elem = grid.number_of_elements
-    neumann_coeffs = np.zeros(n_elem, dtype=_C128)
+    neumann_coeffs = np.zeros(n_elem, dtype=c_dtype)
     rad_mask = bem_mesh.radiator_id > 0
-    neumann_coeffs[rad_mask] = (
-        1j * omega * float(rho) * float(vn_P0) * bem_mesh.w_t[rad_mask]
-    )
+    drive = 1j * omega * float(rho) * float(vn_P0) * bem_mesh.w_t[rad_mask]
+    neumann_coeffs[rad_mask] = np.asarray(drive, dtype=c_dtype)
     neumann_fun = bempp.GridFunction(space_q, coefficients=neumann_coeffs)
-    id_pp = bempp.operators.boundary.sparse.identity(space_p, space_p, space_p)
-    id_qp = bempp.operators.boundary.sparse.identity(space_q, space_p, space_p)
     n_dofs = space_p.global_dof_count
     dense_gb = _estimate_dense_gb(n_dofs)
     if dense_gb > _DENSE_MAX_GB:
         raise RuntimeError(
             f"BEM dense matrix estimate {dense_gb:.2f} GB exceeds {_DENSE_MAX_GB} GB limit"
         )
-    alpha = 1j / k
-    slp = bempp.operators.boundary.helmholtz.single_layer(space_q, space_p, space_p, k)
-    dlp = bempp.operators.boundary.helmholtz.double_layer(space_p, space_p, space_p, k)
-    adlp = bempp.operators.boundary.helmholtz.adjoint_double_layer(space_q, space_p, space_p, k)
-    hyp = bempp.operators.boundary.helmholtz.hypersingular(space_p, space_p, space_p, k)
-    lhs = 0.5 * id_pp - dlp + alpha * hyp
-    rhs_op = -slp - alpha * (adlp + 0.5 * id_qp)
+    if log_numba_threads:
+        print_bem_numba_threading()
+    alpha = np.complex128(1j / k).astype(c_dtype)
+    dual_lhs = space_p
     t_asm = time.perf_counter()
-    lhs_w = lhs.weak_form()
-    rhs_proj = (rhs_op * neumann_fun).projections(lhs.dual_to_range)
+    lhs_mat = np.zeros((n_dofs, n_dofs), dtype=c_dtype)
+    _dense_add_operator(
+        bempp.operators.boundary.sparse.identity(
+            space_p, space_p, space_p, precision=precision
+        ),
+        lhs_mat,
+        0.5,
+    )
+    _dense_add_operator(
+        bempp.operators.boundary.helmholtz.double_layer(
+            space_p,
+            space_p,
+            space_p,
+            k,
+            assembler="dense",
+            precision=precision,
+        ),
+        lhs_mat,
+        -1.0,
+    )
+    _dense_add_operator(
+        bempp.operators.boundary.helmholtz.hypersingular(
+            space_p,
+            space_p,
+            space_p,
+            k,
+            assembler="dense",
+            precision=precision,
+        ),
+        lhs_mat,
+        alpha,
+    )
+    rhs_vec = np.zeros(n_dofs, dtype=c_dtype)
+    _rhs_add_operator(
+        bempp.operators.boundary.helmholtz.single_layer(
+            space_q,
+            space_p,
+            space_p,
+            k,
+            assembler="dense",
+            precision=precision,
+        ),
+        neumann_fun,
+        dual_lhs,
+        rhs_vec,
+        -1.0,
+    )
+    _rhs_add_operator(
+        bempp.operators.boundary.helmholtz.adjoint_double_layer(
+            space_q,
+            space_p,
+            space_p,
+            k,
+            assembler="dense",
+            precision=precision,
+        ),
+        neumann_fun,
+        dual_lhs,
+        rhs_vec,
+        -alpha,
+    )
+    _rhs_add_operator(
+        bempp.operators.boundary.sparse.identity(
+            space_q, space_p, space_p, precision=precision
+        ),
+        neumann_fun,
+        dual_lhs,
+        rhs_vec,
+        -alpha * 0.5,
+    )
     assemble_s = time.perf_counter() - t_asm
     gmres_iters = 0
 
@@ -1095,10 +1264,15 @@ def solve(
         nonlocal gmres_iters
         gmres_iters += 1
 
+    lhs_op = LinearOperator(
+        (n_dofs, n_dofs),
+        matvec=lambda x: lhs_mat @ np.asarray(x, dtype=c_dtype).ravel(),
+        dtype=c_dtype,
+    )
     t_slv = time.perf_counter()
     x, info = scipy_gmres(
-        lhs_w,
-        rhs_proj,
+        lhs_op,
+        rhs_vec,
         rtol=rtol,
         callback=_iter_cb,
         callback_type="legacy",
@@ -1106,7 +1280,7 @@ def solve(
     solve_s = time.perf_counter() - t_slv
     if info != 0:
         raise RuntimeError(f"GMRES did not converge (info={info})")
-    p_gf = bempp.GridFunction(space_p, coefficients=x)
+    p_gf = bempp.GridFunction(space_p, coefficients=np.asarray(x, dtype=c_dtype).ravel())
     stats = BmSolveStats(
         n_dofs=n_dofs,
         assemble_s=assemble_s,
@@ -1125,6 +1299,46 @@ def solve(
         c=float(c),
         vn_P0=float(vn_P0),
         stats=stats,
+    )
+
+
+def neumann_bm_from_p1(
+    bem_mesh: BemMeshData,
+    f_hz: float,
+    *,
+    rho: float,
+    c: float,
+    p1_coefficients: np.ndarray,
+    vn_P0: float = 1.0,
+) -> NeumannBmResult:
+    """Rebuild :class:`NeumannBmResult` from cached P1 coefficients (no re-solve)."""
+    import bempp_cl.api as bempp
+
+    k = 2.0 * math.pi * float(f_hz) / float(c)
+    omega = k * float(c)
+    grid = bem_mesh_to_grid(bem_mesh)
+    space_p = bempp.function_space(grid, "P", 1)
+    space_q = bempp.function_space(grid, "DP", 0)
+    n_elem = grid.number_of_elements
+    neumann_coeffs = np.zeros(n_elem, dtype=_C128)
+    rad_mask = bem_mesh.radiator_id > 0
+    neumann_coeffs[rad_mask] = (
+        1j * omega * float(rho) * float(vn_P0) * bem_mesh.w_t[rad_mask]
+    )
+    neumann_fun = bempp.GridFunction(space_q, coefficients=neumann_coeffs)
+    p1 = np.asarray(p1_coefficients, dtype=_C128).ravel()
+    p_gf = bempp.GridFunction(space_p, coefficients=p1)
+    return NeumannBmResult(
+        grid=grid,
+        space_p=space_p,
+        space_q=space_q,
+        p_gf=p_gf,
+        neumann_fun=neumann_fun,
+        k=k,
+        rho=float(rho),
+        c=float(c),
+        vn_P0=float(vn_P0),
+        stats=None,
     )
 
 

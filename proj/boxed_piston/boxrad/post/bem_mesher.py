@@ -14,9 +14,12 @@ Method
    conforming by construction.
 3. Flat radiator outlines (rings) are inserted into their host patch as
    internal constraint polylines, subdivided to h_rad.
-4. Constraint segments are split until Gabriel (no other constraint point inside
-   or on any segment's diametral circle). A Gabriel segment is an edge of every
-   Delaunay triangulation, so no constraint recovery is needed.
+4. In non-convex patches and patches with radiator rings, constraint segments
+   are split until Gabriel (no other constraint point strictly inside any
+   segment's diametral circle); a Gabriel segment is an edge of every Delaunay
+   triangulation. Convex ring-free patches skip this: their boundary segments
+   are convex-hull edges, which every Delaunay triangulation contains. This
+   avoids non-terminating splitting near small angles (CAD pole fans).
 5. Interior points: an equilateral lattice at 0.85 h (0.85 h_rad inside
    radiators), dropped near constraints and inside diametral circles.
 6. scipy.spatial.Delaunay per patch (Qhull, permissive license); triangles whose
@@ -339,6 +342,23 @@ def remesh_for_bem(V, F, radiators, h_face, h_rad):
 
     remesh = [patch_needs(pid) for pid in range(n_p)]
 
+    # Convex, ring-free patches need no Gabriel enforcement: their boundary
+    # segments lie on the convex hull of the patch points, and hull edges are
+    # always Delaunay edges. Skipping them avoids non-terminating splitting near
+    # small angles (e.g. CAD pole fans on spheres).
+    def _is_convex(pid):
+        if rings[pid] or len(loops[pid]) != 1:
+            return False
+        p = to2d(pid, V[loops[pid][0]])
+        d1 = np.roll(p, -1, axis=0) - p
+        d2 = np.roll(d1, -1, axis=0)
+        cr = d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]
+        scale = float(np.max(np.sum(d1 * d1, axis=1)))
+        sg = np.sign(_signed_area_2d(p))
+        return bool(np.all(sg * cr >= -1e-12 * scale))
+
+    convex = [_is_convex(pid) for pid in range(n_p)]
+
     # Gabriel splitting, global (shared edges propagate to both patches)
     from scipy.spatial import cKDTree
 
@@ -346,7 +366,7 @@ def remesh_for_bem(V, F, radiators, h_face, h_rad):
     while True:
         changed = False
         for pid in range(n_p):
-            if not remesh[pid]:
+            if not remesh[pid] or convex[pid]:
                 continue
             while True:
                 p2, segs, ids = patch_constraints(pid)
@@ -400,7 +420,7 @@ def remesh_for_bem(V, F, radiators, h_face, h_rad):
         # a boundary split may encroach in a neighbor; loop until stable
         stable = True
         for pid in range(n_p):
-            if not remesh[pid]:
+            if not remesh[pid] or convex[pid]:
                 continue
             p2, segs, ids = patch_constraints(pid)
             a, b = p2[segs[:, 0]], p2[segs[:, 1]]
@@ -487,7 +507,7 @@ def remesh_for_bem(V, F, radiators, h_face, h_rad):
         tri = _fix_collinear(P, tri)
         cen = P[tri].mean(axis=1)
         tri = tri[_points_in_rings(cen, bnd)]
-        # constraint check (Gabriel guarantees it)
+        # constraint check (Gabriel / convex hull guarantees it)
         E = set()
         for t in tri:
             for i in range(3):

@@ -45,6 +45,8 @@ class RadiatorGeom:
     clearance_median: float = math.inf
     boss_margin_m: float = math.nan
     depth_m: float = 0.0
+    solid_face_ids: tuple[int, ...] = ()
+    brep_radiating_face_ids: tuple[int, ...] = ()
 
 
 @dataclass
@@ -70,10 +72,13 @@ def _legacy_shape_spec(rad) -> ShapeSpec | None:
     return _legacy_shape(rad)
 
 
-def _radiator_geom(spec: RadiatorSpec, *, tol: float) -> RadiatorGeom:
+def _radiator_geom(
+    spec: RadiatorSpec, *, tol: float, outline_tol_m: float | None = None
+) -> RadiatorGeom:
     if spec.shape is None or spec.pose is None:
         raise ValueError("radiator needs shape and pose")
-    outline = from_shape_spec(spec.shape, tol=1e-6)
+    o_tol = 1e-6 if outline_tol_m is None else outline_tol_m
+    outline = from_shape_spec(spec.shape, tol=o_tol)
     from boxrad.geom import poly2d
 
     verts2d, tris = poly2d.triangulate(outline)
@@ -134,7 +139,9 @@ def _empty_solid_mesh() -> TriMesh:
     )
 
 
-def from_parametric(cfg: Config, *, tol: float = 1e-5) -> Geometry:
+def from_parametric(
+    cfg: Config, *, tol: float = 1e-5, outline_tol_m: float | None = None
+) -> Geometry:
     spec = cfg.geometry_spec
     if spec is None or spec.tag != "parametric":
         raise ValueError("expected parametric geometry")
@@ -161,7 +168,9 @@ def from_parametric(cfg: Config, *, tol: float = 1e-5) -> Geometry:
             raise ValueError("parametric solid is not closed")
         if solid.volume <= 0.0:
             raise ValueError("parametric solid has non-positive volume")
-    radiators = [_radiator_geom(rd, tol=tol) for rd in spec.radiators]
+    radiators = [
+        _radiator_geom(rd, tol=tol, outline_tol_m=outline_tol_m) for rd in spec.radiators
+    ]
     return Geometry(
         solid=solid,
         radiators=radiators,
@@ -169,6 +178,7 @@ def from_parametric(cfg: Config, *, tol: float = 1e-5) -> Geometry:
         provenance={
             "builder": "parametric",
             "tol": tol,
+            "outline_tol_m": outline_tol_m if outline_tol_m is not None else 1e-6,
             "part_count": len(parts),
             "precision": precision,
         },
@@ -458,6 +468,15 @@ def resolve_geometry_config_dir(
     return None
 
 
+def apply_numerics_test_motion(cfg: Config, geom: Geometry) -> None:
+    """Apply ``numerics.test_motion`` to parametric/STEP radiators (FDTD and BEM weights)."""
+    motion = cfg.numerics.test_motion
+    if motion == "axial":
+        return
+    for rd in geom.radiators:
+        rd.motion = motion
+
+
 def build_geometry(
     cfg: Config,
     tol: float = 1e-5,
@@ -487,6 +506,7 @@ def build_geometry(
             seating_check(geom, rd, eps=eps)
         else:
             seating_check(geom, rd)
+    apply_numerics_test_motion(cfg, geom)
     return geom
 
 

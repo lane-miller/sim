@@ -6,7 +6,7 @@ import hashlib
 import math
 import warnings
 from pathlib import Path
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -23,7 +23,7 @@ from boxrad.geom.mesh import (
     weld,
 )
 from boxrad.geom.poly2d import Outline
-from boxrad.geom.step_io import read_step
+from boxrad.geom.step_io import _weld_face_ids, read_step
 from boxrad.geomconfig import GeometrySpec, RadiatorSpec, StepPartSpec
 
 _F64 = np.float64
@@ -128,14 +128,84 @@ def _solid_mesh(
     deflection_m: float,
     R: np.ndarray,
     t: np.ndarray,
-) -> TriMesh:
+    angular_deg: float = _ANGULAR_DEG,
+) -> tuple[TriMesh, np.ndarray]:
     defl_mm = deflection_m * 1e3
-    ang = math.radians(_ANGULAR_DEG)
+    ang = math.radians(angular_deg)
     shp_w = ocp.transform_shape(shape_mm, R, t)
-    V_mm, F, _fid = ocp.tessellate(shp_w, defl_mm, ang)
+    V_mm, F, fid = ocp.tessellate(shp_w, defl_mm, ang)
     V_m = V_mm * 1e-3
-    mesh = weld(V_m, F)
-    return mesh
+    lo = np.min(V_m, axis=0)
+    hi = np.max(V_m, axis=0)
+    w_tol = 1e-9 * max(float(np.linalg.norm(hi - lo)), 1.0)
+    v, f, brep_fid = _weld_face_ids(V_m, F, fid, tol=w_tol)
+    return TriMesh(v, f), brep_fid
+
+
+def _map_brep_radiating_faces_to_mesh(
+    brep_ids: tuple[int, ...], brep_per_tri: np.ndarray
+) -> tuple[int, ...]:
+    if not brep_ids:
+        return ()
+    want = np.asarray(brep_ids, dtype=np.int64)
+    mesh_ids = np.flatnonzero(np.isin(brep_per_tri, want))
+    return tuple(int(i) for i in mesh_ids)
+
+
+def _triangle_centroids(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    v0 = vertices[faces[:, 0]]
+    v1 = vertices[faces[:, 1]]
+    v2 = vertices[faces[:, 2]]
+    return (v0 + v1 + v2) / 3.0
+
+
+def _brep_face_ids_after_union(
+    *,
+    solids_for_union: list,
+    R: np.ndarray,
+    t: np.ndarray,
+    deflection_m: float,
+    solid: TriMesh,
+    angular_deg: float = _ANGULAR_DEG,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Label each triangle of a manifold-union solid with its source B-rep face id."""
+    lo = solid.vertices.min(axis=0)
+    hi = solid.vertices.max(axis=0)
+    l_bbox = float(np.linalg.norm(hi - lo))
+    cen_tol = 1e-9 * max(l_bbox, 1.0)
+    ref_v: list[np.ndarray] = []
+    ref_f: list[np.ndarray] = []
+    ref_fid: list[np.ndarray] = []
+    v_off = 0
+    face_off = 0
+    for shape_mm in solids_for_union:
+        shp_w = ocp.transform_shape(shape_mm, R, t)
+        V_mm, F, fid = ocp.tessellate(
+            shp_w, deflection_m * 1e3, math.radians(angular_deg)
+        )
+        V_m = np.asarray(V_mm, dtype=_F64) * 1e-3
+        fid_g = np.asarray(fid, dtype=np.int64) + face_off
+        v, f, brep = _weld_face_ids(V_m, F, fid_g)
+        ref_v.append(v)
+        ref_f.append(f + v_off)
+        ref_fid.append(brep)
+        v_off += v.shape[0]
+        if fid.size:
+            face_off = int(np.max(fid_g)) + 1
+    ref_mesh = TriMesh(np.vstack(ref_v), np.vstack(ref_f))
+    ref_brep = np.concatenate(ref_fid)
+    ref_c = _triangle_centroids(ref_mesh.vertices, ref_mesh.faces)
+    out_c = _triangle_centroids(solid.vertices, solid.faces)
+    n_out = solid.faces.shape[0]
+    out_brep = np.full(n_out, -1, dtype=np.int64)
+    matched = np.zeros(n_out, dtype=bool)
+    for i, c in enumerate(out_c):
+        d = np.linalg.norm(ref_c - c, axis=1)
+        j = int(np.argmin(d))
+        if float(d[j]) <= cen_tol:
+            out_brep[i] = ref_brep[j]
+            matched[i] = True
+    return out_brep, matched
 
 
 def _check_overlap(
@@ -207,16 +277,46 @@ def _face_wire_distances_m(
     ]
 
 
-def _mesh_face_nodes(shape_mm, *, deflection_m: float) -> tuple[list[Any], dict[int, list[tuple[float, float, float]]]]:
+def _boundary_interior_node_indices(tri) -> tuple[frozenset[int], frozenset[int]]:
+    """0-based indices: boundary = vertices on triangulation edges used once."""
+    edge_use: dict[tuple[int, int], int] = {}
+    for i in range(1, tri.NbTriangles() + 1):
+        n1, n2, n3 = tri.Triangle(i).Get()
+        for a, b in ((n1, n2), (n2, n3), (n3, n1)):
+            e = (min(a, b), max(a, b))
+            edge_use[e] = edge_use.get(e, 0) + 1
+    boundary: set[int] = set()
+    for (a, b), cnt in edge_use.items():
+        if cnt == 1:
+            boundary.add(a - 1)
+            boundary.add(b - 1)
+    n_nodes = tri.NbNodes()
+    interior = frozenset(i for i in range(n_nodes) if i not in boundary)
+    return frozenset(boundary), interior
+
+
+def _mesh_face_nodes(
+    shape_mm,
+    *,
+    deflection_m: float,
+    angular_deg: float = _ANGULAR_DEG,
+) -> tuple[
+    list[Any],
+    dict[int, list[tuple[float, float, float]]],
+    dict[int, frozenset[int]],
+    dict[int, frozenset[int]],
+]:
     from OCP.BRep import BRep_Tool
     from OCP.BRepMesh import BRepMesh_IncrementalMesh
     from OCP.TopLoc import TopLoc_Location
 
     defl_mm = min(deflection_m, 1e-5) * 1e3
-    ang = math.radians(_ANGULAR_DEG)
+    ang = math.radians(angular_deg)
     BRepMesh_IncrementalMesh(shape_mm, defl_mm, False, ang, True)
     faces = list(ocp.iterate_faces(shape_mm))
     nodes_by_face: dict[int, list[tuple[float, float, float]]] = {}
+    boundary_by_face: dict[int, frozenset[int]] = {}
+    interior_by_face: dict[int, frozenset[int]] = {}
     for fid, face in enumerate(faces):
         loc = TopLoc_Location()
         tri = BRep_Tool.Triangulation_s(face, loc)
@@ -231,7 +331,44 @@ def _mesh_face_nodes(shape_mm, *, deflection_m: float) -> tuple[list[Any], dict[
             pts.append((float(pnt.X()), float(pnt.Y()), float(pnt.Z())))
         if pts:
             nodes_by_face[fid] = pts
-    return faces, nodes_by_face
+            bnd, interior = _boundary_interior_node_indices(tri)
+            boundary_by_face[fid] = bnd
+            interior_by_face[fid] = interior
+    return faces, nodes_by_face, boundary_by_face, interior_by_face
+
+
+def _classify_solid_face_radiating(
+    ds: list[float],
+    boundary: frozenset[int],
+    interior: frozenset[int],
+    *,
+    is_plane: bool,
+) -> bool:
+    """Return True if the face is radiating; raise when the skin straddles the face interior."""
+    if not ds:
+        return False
+    all_touch = True
+    any_touch = False
+    any_interior_touch = False
+    for i, d in enumerate(ds):
+        touch = d <= _CONTACT_TOL_M
+        if touch:
+            any_touch = True
+            if i in interior:
+                any_interior_touch = True
+        else:
+            all_touch = False
+    if not any_touch:
+        return False
+    if all_touch:
+        return True
+    if not interior:
+        if is_plane:
+            return False
+        raise ValueError("split the face along the radiator rim in CAD")
+    if any_interior_touch:
+        raise ValueError("split the face along the radiator rim in CAD")
+    return False
 
 
 def _faces_compound_near_bbox(
@@ -266,21 +403,32 @@ class _DistanceQueryBuild:
         deflection_m: float,
         ref_bbox_mm: tuple[float, float, float, float, float, float],
         slow: bool = False,
+        angular_deg: float = _ANGULAR_DEG,
     ) -> None:
         self._source_mm = source_mm
         self._target_mm = target_mm
         self._deflection_m = deflection_m
+        self._angular_deg = angular_deg
         self._ref_bbox_mm = ref_bbox_mm
         self._slow = slow
         self._faces: list[Any] | None = None
         self._nodes_by_face: dict[int, list[tuple[float, float, float]]] | None = None
+        self._boundary_by_face: dict[int, frozenset[int]] | None = None
+        self._interior_by_face: dict[int, frozenset[int]] | None = None
         self._target_by_face: dict[int, Any] = {}
         self._cache: dict[int, _FaceDistCache] = {}
 
     def _ensure_mesh(self) -> None:
         if self._faces is None:
-            self._faces, self._nodes_by_face = _mesh_face_nodes(
-                self._source_mm, deflection_m=self._deflection_m
+            (
+                self._faces,
+                self._nodes_by_face,
+                self._boundary_by_face,
+                self._interior_by_face,
+            ) = _mesh_face_nodes(
+                self._source_mm,
+                deflection_m=self._deflection_m,
+                angular_deg=self._angular_deg,
             )
 
     def faces(self) -> list[Any]:
@@ -367,16 +515,19 @@ class _StepContactBuild:
         *,
         deflection_m: float,
         slow: bool = False,
+        angular_deg: float = _ANGULAR_DEG,
     ) -> None:
         self.skin_w = skin_w
         self.solid_union = solid_union
         self.deflection_m = deflection_m
+        self.angular_deg = angular_deg
         self._skin_to_solid = _DistanceQueryBuild(
             skin_w,
             solid_union,
             deflection_m=deflection_m,
             ref_bbox_mm=ocp.bbox(solid_union),
             slow=slow,
+            angular_deg=angular_deg,
         )
         self._solid_to_skin = _DistanceQueryBuild(
             solid_union,
@@ -384,6 +535,7 @@ class _StepContactBuild:
             deflection_m=deflection_m,
             ref_bbox_mm=ocp.bbox(skin_w),
             slow=slow,
+            angular_deg=angular_deg,
         )
 
     def skin_faces_and_by_face(self) -> tuple[list[Any], dict[int, list[float]]]:
@@ -407,7 +559,7 @@ def _node_distances_by_face_slow(
     deflection_m: float,
     ref_bbox_mm: tuple[float, float, float, float, float, float] | None = None,
 ) -> tuple[list[Any], dict[int, list[float]]]:
-    faces, nodes_by_face = _mesh_face_nodes(shape_mm, deflection_m=deflection_m)
+    faces, nodes_by_face, _, _ = _mesh_face_nodes(shape_mm, deflection_m=deflection_m)
     if ref_bbox_mm is None:
         ref_bbox_mm = ocp.bbox(solid_mm)
     by_face: dict[int, list[float]] = {}
@@ -696,7 +848,10 @@ def _skin_contact_faces(
             t_skin = max(t_skin, max(ds))
     if not contact:
         raise ValueError(f"radiator part {part!r} does not touch any solid part")
-    V_mm = ocp.tessellate(skin_w, deflection_m * 1e3, math.radians(_ANGULAR_DEG))[0]
+    ang_deg = (
+        contact_build.angular_deg if contact_build is not None else _ANGULAR_DEG
+    )
+    V_mm = ocp.tessellate(skin_w, deflection_m * 1e3, math.radians(ang_deg))[0]
     for p in V_mm:
         d = ocp.distance_point_shape(
             solid_union,
@@ -711,9 +866,10 @@ def _max_skin_thickness_m(
     solid_union,
     *,
     deflection_m: float,
+    angular_deg: float = _ANGULAR_DEG,
 ) -> float:
     V_mm = ocp.tessellate(
-        skin_w, deflection_m * 1e3, math.radians(_ANGULAR_DEG)
+        skin_w, deflection_m * 1e3, math.radians(angular_deg)
     )[0]
     t_skin = 0.0
     for p in V_mm:
@@ -760,26 +916,24 @@ def _solid_radiating_faces(
         by_face = build.solid_faces_and_by_face(solid_faces)
     from OCP.GeomAbs import GeomAbs_Plane
 
+    if contact_build is not None:
+        q = contact_build._solid_to_skin
+    else:
+        q = build._solid_to_skin
     radiating: list[int] = []
     faces = solid_faces
+    assert q._boundary_by_face is not None and q._interior_by_face is not None
     for fid, ds in by_face.items():
-        if not ds:
-            continue
-        touching = [d for d in ds if d <= _CONTACT_TOL_M]
-        if not touching:
-            continue
-        if len(touching) != len(ds):
-            face = faces[fid] if fid < len(faces) else None
-            is_plane = (
-                face is not None
-                and ocp.face_surface_kind(face) == GeomAbs_Plane
-            )
-            if is_plane:
-                continue
-            raise ValueError(
-                "split the face along the radiator rim in CAD"
-            )
-        radiating.append(fid)
+        face = faces[fid] if fid < len(faces) else None
+        is_plane = (
+            face is not None and ocp.face_surface_kind(face) == GeomAbs_Plane
+        )
+        boundary = q._boundary_by_face.get(fid, frozenset())
+        interior = q._interior_by_face.get(fid, frozenset())
+        if _classify_solid_face_radiating(
+            ds, boundary, interior, is_plane=is_plane
+        ):
+            radiating.append(fid)
     if not radiating:
         raise ValueError("radiator skin does not coincide with any solid face")
     nonplanar: list[int] = []
@@ -837,7 +991,10 @@ def _mesh3d_radiator_metrics(
         contact_build=contact_build,
     )
     verts, tris = _triangles_from_solid_faces(
-        solid_union, rad_ids, deflection_m=deflection_m
+        solid_union,
+        rad_ids,
+        deflection_m=deflection_m,
+        angular_deg=contact_build.angular_deg,
     )
     return frozenset(rad_ids), verts, tris, t_skin
 
@@ -867,9 +1024,10 @@ def _triangles_from_solid_faces(
     face_ids: list[int],
     *,
     deflection_m: float,
+    angular_deg: float = _ANGULAR_DEG,
 ) -> tuple[np.ndarray, np.ndarray]:
     defl_mm = deflection_m * 1e3
-    ang = math.radians(_ANGULAR_DEG)
+    ang = math.radians(angular_deg)
     V_mm, F, tri_face_id = ocp.tessellate(solid_w, defl_mm, ang)
     radiating = set(int(x) for x in face_ids)
     mask = np.array([int(fid) in radiating for fid in tri_face_id], dtype=bool)
@@ -969,8 +1127,12 @@ def _max_skin_thickness_m_with_build(
     deflection_m: float,
     contact_build: _StepContactBuild,
 ) -> float:
-    del contact_build
-    return _max_skin_thickness_m(skin_w, solid_union, deflection_m=deflection_m)
+    return _max_skin_thickness_m(
+        skin_w,
+        solid_union,
+        deflection_m=deflection_m,
+        angular_deg=contact_build.angular_deg,
+    )
 
 
 def _mesh3d_radiator(
@@ -985,12 +1147,14 @@ def _mesh3d_radiator(
     outline_deflection_m: float,
     h_nom: float,
     contact_build: _StepContactBuild | None = None,
+    angular_deg: float = _ANGULAR_DEG,
 ):
     from boxrad.geom.geometry import RadiatorGeom
 
     if contact_build is not None:
         skin_w = contact_build.skin_w
         solid_union = contact_build.solid_union
+        angular_deg = contact_build.angular_deg
     else:
         skin_w = ocp.transform_shape(skin_shape_mm, R, t)
         solid_union = (
@@ -999,7 +1163,7 @@ def _mesh3d_radiator(
             else solid_shapes_mm[0]
         )
         contact_build = _StepContactBuild(
-            skin_w, solid_union, deflection_m=deflection_m
+            skin_w, solid_union, deflection_m=deflection_m, angular_deg=angular_deg
         )
     solid_w = solid_union
     t_skin = _max_skin_thickness_m_with_build(
@@ -1009,7 +1173,10 @@ def _mesh3d_radiator(
         solid_w, skin_w, deflection_m=deflection_m, contact_build=contact_build
     )
     verts, tris = _triangles_from_solid_faces(
-        solid_w, rad_face_ids, deflection_m=deflection_m
+        solid_w,
+        rad_face_ids,
+        deflection_m=deflection_m,
+        angular_deg=angular_deg,
     )
     rim_full = _rim_wire_from_skin(
         skin_w,
@@ -1043,7 +1210,7 @@ def _mesh3d_radiator(
                 f"{name}: radiator rim is not planar; set radiator.axis explicitly"
             )
     skin_centroid = np.mean(
-        ocp.tessellate(skin_w, deflection_m * 1e3, math.radians(_ANGULAR_DEG))[0],
+        ocp.tessellate(skin_w, deflection_m * 1e3, math.radians(angular_deg))[0],
         axis=0,
     ) * 1e-3
     if np.dot(skin_centroid - rim_center, n_rim) <= 0.0:
@@ -1098,6 +1265,7 @@ def _mesh3d_radiator(
         depth_m=depth,
         boss_margin_m=math.nan,
         motion=radiator_spec.motion,
+        brep_radiating_face_ids=tuple(int(x) for x in rad_face_ids),
     )
     warns: list[str] = []
     if t_skin > 0.5e-3:
@@ -1147,6 +1315,7 @@ def _build_step_radiator(
     deflection_m: float,
     outline_deflection_m: float,
     h_nom: float,
+    angular_deg: float = _ANGULAR_DEG,
 ):
     skin_w = ocp.transform_shape(skin_shape_mm, R, t)
     solid_union = (
@@ -1155,7 +1324,7 @@ def _build_step_radiator(
         else solid_shapes_mm[0]
     )
     contact_build = _StepContactBuild(
-        skin_w, solid_union, deflection_m=deflection_m
+        skin_w, solid_union, deflection_m=deflection_m, angular_deg=angular_deg
     )
     if _has_nonplanar_skin_contact(
         skin_w, solid_union, deflection_m=deflection_m, contact_build=contact_build
@@ -1171,6 +1340,7 @@ def _build_step_radiator(
             outline_deflection_m=outline_deflection_m,
             h_nom=h_nom,
             contact_build=contact_build,
+            angular_deg=angular_deg,
         )
     return _flat_radiator(
         name=name,
@@ -1182,6 +1352,7 @@ def _build_step_radiator(
         outline_deflection_m=outline_deflection_m,
         h_nom=h_nom,
         contact_build=contact_build,
+        angular_deg=angular_deg,
     )
 
 
@@ -1196,12 +1367,14 @@ def _flat_radiator(
     outline_deflection_m: float,
     h_nom: float,
     contact_build: _StepContactBuild | None = None,
+    angular_deg: float = _ANGULAR_DEG,
 ):
     from boxrad.geom.geometry import RadiatorGeom
 
     if contact_build is not None:
         skin_w = contact_build.skin_w
         solid_union = contact_build.solid_union
+        angular_deg = contact_build.angular_deg
     else:
         skin_w = ocp.transform_shape(skin_shape_mm, R, t)
         solid_union = (
@@ -1210,7 +1383,7 @@ def _flat_radiator(
             else solid_shapes_mm[0]
         )
         contact_build = _StepContactBuild(
-            skin_w, solid_union, deflection_m=deflection_m
+            skin_w, solid_union, deflection_m=deflection_m, angular_deg=angular_deg
         )
     face, t_skin = _thin_flat_base_face(
         skin_w,
@@ -1221,7 +1394,7 @@ def _flat_radiator(
     )
     n1, off1, cen1 = _plane_face_data(face)
     skin_centroid_mm = np.mean(
-        ocp.tessellate(skin_w, deflection_m * 1e3, math.radians(_ANGULAR_DEG))[0],
+        ocp.tessellate(skin_w, deflection_m * 1e3, math.radians(angular_deg))[0],
         axis=0,
     )
     skin_centroid = skin_centroid_mm * 1e-3
@@ -1279,6 +1452,7 @@ def from_step(
     config_dir: Path | None = None,
     tol: float = 1e-5,
     outline_deflection_m: float | None = None,
+    angular_deg: float = _ANGULAR_DEG,
 ):
     from boxrad.geom.geometry import Geometry, resolve_geometry_config_dir, seating_check
 
@@ -1306,7 +1480,7 @@ def from_step(
         outline_deflection_m = h_nom / 100.0
 
     R, t, exact_perm, T, T_inv = placement_matrices(step)
-    model = read_step(step_path, deflection_m=deflection_m)
+    model = read_step(step_path, deflection_m=deflection_m, angular_deg=angular_deg)
     build_warnings: list[str] = list(model.warnings)
 
     used: set[str] = set()
@@ -1327,7 +1501,7 @@ def from_step(
         )
 
     solid_shapes_mm: dict[str, Any] = {}
-    components: list[tuple[str, TriMesh]] = []
+    components: list[tuple[str, TriMesh, np.ndarray]] = []
     part_meta: dict[str, dict[str, Any]] = {}
 
     for part_name in step.solid_parts:
@@ -1335,18 +1509,37 @@ def from_step(
         shape_mm = sp.shape
         shape_w = ocp.transform_shape(shape_mm, R, t)
         V_w = _transform_points(sp.V, R, t)
-        part_mesh = weld(V_w, sp.F)
+        lo = np.min(V_w, axis=0)
+        hi = np.max(V_w, axis=0)
+        w_tol = 1e-9 * max(float(np.linalg.norm(hi - lo)), 1.0)
+        if sp.face_id.shape[0] == sp.F.shape[0]:
+            v_w, f_w, brep_fid = _weld_face_ids(V_w, sp.F, sp.face_id, tol=w_tol)
+        else:
+            v_w, f_w, brep_fid = _weld_face_ids(
+                V_w,
+                sp.F,
+                np.zeros(sp.F.shape[0], dtype=np.int64),
+                tol=w_tol,
+            )
+        part_mesh = TriMesh(v_w, f_w)
         label = part_name if sp.n_solids == 1 else f"{part_name}#0"
-        components.append((label, part_mesh))
+        components.append((label, part_mesh, brep_fid))
         if sp.n_solids > 1:
+            face_off = int(np.max(brep_fid)) + 1 if brep_fid.size else 0
             for si, solid in enumerate(ocp.iter_solids(shape_w)):
                 if si == 0:
                     continue
                 label_i = f"{part_name}#{si}"
-                mesh = _solid_mesh(
-                    solid, deflection_m=deflection_m, R=np.eye(3), t=np.zeros(3)
+                mesh, fid = _solid_mesh(
+                    solid,
+                    deflection_m=deflection_m,
+                    R=np.eye(3),
+                    t=np.zeros(3),
+                    angular_deg=angular_deg,
                 )
-                components.append((label_i, mesh))
+                if fid.size:
+                    fid = fid + face_off
+                components.append((label_i, mesh, fid))
         solid_shapes_mm[part_name] = shape_w
         part_meta[part_name] = {
             "n_solids": sp.n_solids,
@@ -1355,15 +1548,26 @@ def from_step(
             "mesh_volume_m3": sp.mesh_volume_m3,
         }
 
-    _check_overlap(components)
+    comp_meshes = [m for _, m, _ in components]
+    _check_overlap([(lbl, m) for lbl, m, _ in components])
 
-    comp_meshes = [m for _, m in components]
+    comp_brep_ids = [np.asarray(fid, dtype=np.int64) for _, _, fid in components]
+    union_tri_matched: np.ndarray | None = None
     if len(comp_meshes) == 1:
-        solid = weld(comp_meshes[0].vertices, comp_meshes[0].faces)
+        solid = TriMesh(comp_meshes[0].vertices, comp_meshes[0].faces)
+        solid_brep_face_id = comp_brep_ids[0]
         precision = "single"
     else:
         solid = union_meshes(comp_meshes)
         solid = weld(solid.vertices, solid.faces)
+        solid_brep_face_id, union_tri_matched = _brep_face_ids_after_union(
+            solids_for_union=[solid_shapes_mm[pn] for pn in step.solid_parts],
+            R=R,
+            t=t,
+            deflection_m=deflection_m,
+            solid=solid,
+            angular_deg=angular_deg,
+        )
         precision = "union"
 
     solids_for_contact = [solid_shapes_mm[pn] for pn in step.solid_parts]
@@ -1382,7 +1586,24 @@ def from_step(
             deflection_m=deflection_m,
             outline_deflection_m=outline_deflection_m,
             h_nom=h_nom,
+            angular_deg=angular_deg,
         )
+        if rd_geom.kind == "mesh3d" and rd_geom.brep_radiating_face_ids:
+            mesh_ids = _map_brep_radiating_faces_to_mesh(
+                rd_geom.brep_radiating_face_ids, solid_brep_face_id
+            )
+            if not mesh_ids:
+                raise ValueError(
+                    f"radiator {rd.name!r}: no solid mesh triangles for B-rep "
+                    f"radiating faces {rd_geom.brep_radiating_face_ids}"
+                )
+            if union_tri_matched is not None:
+                midx = np.asarray(mesh_ids, dtype=np.int64)
+                if not np.all(union_tri_matched[midx]):
+                    raise NotImplementedError(
+                        f"mesh3d BEM on unioned STEP solids [{rd.name}]"
+                    )
+            rd_geom = replace(rd_geom, solid_face_ids=mesh_ids)
         radiators.append(rd_geom)
         build_warnings.extend(rd_warns)
 
@@ -1399,6 +1620,7 @@ def from_step(
         "placement_exact_permutation": exact_perm,
         "deflection_m": deflection_m,
         "outline_deflection_m": outline_deflection_m,
+        "angular_deg": angular_deg,
         "h_nominal_m": h_nom,
         "parts": part_meta,
         "reader_warnings": model.warnings,

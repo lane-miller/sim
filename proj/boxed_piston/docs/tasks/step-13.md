@@ -66,12 +66,13 @@ z_{\text{cap}}=-\frac{j}{1-\mu_0}\sum_n\frac{2n+1}{2}\,I_n^2\,\frac{h_n(ka)}{h_n
   - cap consistency: Re $z_{\text{cap}}$ vs surface power from `sphere_cap_field` at $r=a$ (θ₀ = 15°, ka = 0.5, 3), to 1e-5 relative.
 
 **(2) BEM mesh from `Geometry`**, `bem_ref.mesh_from_geometry(geom, f, epw=8, h_max=0.020, h_rad=0.005, h_gap=None)`:
-- BEM mesh: boxrad.post.bem_mesher.remesh_for_bem (planar patches, shared edge splits, Gabriel constraints, lattice + scipy Delaunay; curved facets under target kept), on bem_geometry (tol 0.1 mm); epw 8; h_rad 5 mm; h_gap = g/3 within 2g for S6.
+- BEM mesh: boxrad.post.bem_mesher.remesh_for_bem (planar patches, shared edge splits, Gabriel constraints, lattice + scipy Delaunay; curved facets under target kept), on `bem_geometry` (defaults below); epw 8; h_rad 5 mm; h_gap = g/3 within 2g for S6.
+- **`bem_geometry` defaults:** solid linear deflection `bem_tol_m=2.5\times10^{-4}` m, angular deflection `bem_angular_deg=10°` (STEP/`read_step` only; FDTD stays 5°), flat radiator outlines `outline_tol_m=5\times10^{-5}` m (parametric and STEP `outline_deflection_m`).
 - **v1 mesh criterion:** ``epw = 8`` (longest edge $\le \lambda/8$); validated by the C13b BEM-vs-analytic gate. Target edge $\min(\lambda/\text{epw}, h_{max})$; $h_{rad}$ on radiator triangles; $h_{gap}$ on triangles within $2g$ of another component (S6 only).
 - Returns vertices, triangles, radiator id, $w_t$, and n_tri, n_dof, max aspect ratio.
-- Tests (`tests/test_bem_mesh.py`, no bempp): closed mesh; per-radiator meshed area equals outline polygon area (shoelace, pose frame) to 1e-12; S1 memory dry run $\le 1$ GB.
+- Tests (`tests/test_bem_mesh.py`, no bempp): closed mesh; per-radiator meshed area equals outline polygon area (shoelace, pose frame) to 1e-12; S1 memory dry run $\le 3$ GB (measured RSS model below).
 
-**(3) Memory dry run:** `bem_ref.memory_estimate(mesh)` = $n_{ops}\,n_{dof}^2\cdot16$ B, with $n_{ops}$ from bem_ref's actual formulation. Every gate script takes `--bem-dry-run`: build all BEM meshes at all frequencies, print n_dof and GB per frequency, solve nothing. Solves above `--max-gb` (default 12) are skipped and printed as CHECK.
+**(3) Memory / time dry run (measured BEM solve, double precision):** `bem_ref.memory_estimate(mesh)` = $0.5\times10^9 + 140\,n_{\mathrm{vertices}}^2$ B; `bem_ref.time_estimate_s(mesh)` = $125\,(n_{\mathrm{tri}}/5120)^2$ s. Every gate script takes `--bem-dry-run`: build all BEM meshes at all frequencies, print `n_dof`, GB, and `t_est` per frequency, solve nothing. Solves above `--max-gb` (default 3) are skipped and printed as CHECK.
 
 **(4) Solve wrapper** (reuse the C18(ii) path): `bem_ref.solve(mesh, f)` → $\langle p\rangle$ per radiator and `field(points)`. One cache file per case, `showcase/out/bem_cache/<case>.npz`, keyed by mesh sha + f; overwritten on key change.
 
@@ -148,9 +149,9 @@ python -m pytest proj/boxed_piston/tests -q
 
 ## 4. Existing API (Cursor fills in during 13a)
 
-- `boxrad/post/bem_ref.py`: Burton–Miller exterior Neumann, P1 pressure / DP0 Neumann data; `solve_neumann_bm(grid, k, vn_P0, rho, c)` assembles `0.5·I − D + (i/k)·W`, one dense `n_dof²` block (`n_ops=1` in `memory_estimate`).
+- `boxrad/post/bem_ref.py`: Burton–Miller exterior Neumann, P1 pressure / DP0 Neumann data; `solve_neumann_bm(grid, k, vn_P0, rho, c)` assembles `0.5·I − D + (i/k)·W`, one dense `n_dof²` block.
 - `h_target_from_frequency(f_hz, c, *, epw, h_max)`, `box_mesh(...)`, `BoxMeshCache`, `NeumannBmResult` with `zrad()`, `field_at`, `surface_pressure_at`, `transfer_at`.
-- `bem_geometry(cfg, bem_tol_m=1e-4)` → `Geometry` (BEM tessellation); `mesh_from_geometry(geom, f, *, epw=8, h_max, h_rad, h_gap, gap_m, c=343)` → `bem_mesher.remesh_for_bem` → `BemMeshData`; `memory_estimate(mesh)`; `bem_mesh_to_grid(mesh)`; `solve(bem_mesh, f, *, rho, c, vn_P0)`.
+- `bem_geometry(cfg, bem_tol_m=2.5e-4, bem_angular_deg=10, outline_tol_m=5e-5)` → `Geometry`; `mesh_from_geometry(...)` → `BemMeshData`; `memory_estimate(mesh)`, `time_estimate_s(mesh)`; `bem_mesh_to_grid(mesh)`; `solve(bem_mesh, f, *, rho, c, vn_P0)`.
 - C18(ii) cache: `c09_bem_cache_path` / `save_c09_bem_cache` / `load_c09_bem_cache`; step-13 gates use `showcase/out/bem_cache/<case>.npz` (mesh-sha + `f` key).
 - BEM surface mesher: `boxrad/post/bem_mesher.py` — `remesh_for_bem`, `FlatRadiator`, `Mesh3dRadiator`.
 - `boxrad/validation/analytic.py`: `sphere_cap_z(ka, theta0)`, `sphere_cap_field(k, a, theta0, r, theta, *, rho, c, u0)`.

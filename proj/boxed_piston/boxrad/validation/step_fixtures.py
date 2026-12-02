@@ -576,4 +576,60 @@ def cyl_boss_tangent(path: str | Path) -> None:
     _write_cyl_boss(path, tangent=True)
 
 
+_SPHERE_CAP_A_M = 0.10
+_SPHERE_CAP_THETA0_RAD = math.radians(15.0)
+_SPHERE_CAP_SKIN_MM = 0.1
+
+
+def _xz(a_mm: float, th: float) -> tuple[float, float, float]:
+    """Point on a sphere of radius ``a_mm`` at polar angle ``th`` (y = 0 meridian)."""
+    return (a_mm * math.sin(th), 0.0, a_mm * math.cos(th))
+
+
+def _sphere_cap_meridian_face(a_mm: float, th0: float, *, r0_mm: float, r1_mm: float):
+    """Meridian face in the y = 0 plane for z-revolution (radii ``r0_mm``..``r1_mm``, θ ∈ [0, th0])."""
+    p_n = _xz(r0_mm, 0.0)
+    p_t = _xz(r0_mm, th0)
+    p_s = _xz(r1_mm, 0.0)
+    p_u = _xz(r1_mm, th0)
+    pm_cap = _xz(r0_mm, 0.5 * th0)
+    pm_upper = _xz(r1_mm, 0.5 * th0)
+    edges = [
+        ocp.make_edge_arc_3pt(p_n, pm_cap, p_t),
+        ocp.make_edge_line(p_t, p_u),
+        ocp.make_edge_arc_3pt(p_u, pm_upper, p_s),
+        ocp.make_edge_line(p_s, p_n),
+    ]
+    wire = ocp.make_wire_from_edges(edges)
+    return ocp.make_face_from_wire(wire)
+
+
+def _sphere_cap_solid_mm(a_mm: float, th0: float):
+    """Rigid sphere with cap/rest split at polar angle ``th0`` (z-clip fuse, no unify)."""
+    sphere = ocp.make_sphere(a_mm, (0.0, 0.0, 0.0))
+    z0 = a_mm * math.cos(th0)
+    lower = ocp.clip_z_le(sphere, z0)
+    upper = ocp.clip_z_ge(sphere, z0)
+    return ocp.fuse(lower, upper)
+
+
+def _sphere_cap_skin_mm(a_mm: float, th0: float, *, thick_mm: float = _SPHERE_CAP_SKIN_MM):
+    face = _sphere_cap_meridian_face(a_mm, th0, r0_mm=a_mm, r1_mm=a_mm + thick_mm)
+    return ocp.make_revol(face)
+
+
+def sphere_cap(path: str | Path, unit: str = "MM") -> None:
+    """Rigid sphere (a = 0.10 m, θ₀ = 15°) with a thin cap skin; radiator ``cap``, axis +z."""
+    a_mm = _SPHERE_CAP_A_M * 1e3
+    th0 = _SPHERE_CAP_THETA0_RAD
+    body = _sphere_cap_solid_mm(a_mm, th0)
+    skin = _sphere_cap_skin_mm(a_mm, th0)
+    ocp.write_named_step(
+        path,
+        [("sphere", body), ("cap", skin)],
+        unit=unit,
+        quiet=True,
+    )
+
+
 NESTED_TRANSLATION_M = tuple(v * 1e-3 for v in _NESTED_TRANS_MM)

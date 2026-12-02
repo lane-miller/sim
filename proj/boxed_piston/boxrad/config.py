@@ -98,6 +98,14 @@ class Numerics:
     min_edge_cells: int = 3
     drive_radiators: list[str] | None = None  # parametric: subset to drive; default all
     test_source: TestSource | None = None  # validation-only; parametric free-field gate
+    test_motion: str = "axial"  # hidden: "uniform_normal" for validation (parametric/STEP only)
+
+
+def _parse_test_motion(raw: Any) -> str:
+    motion = "axial" if raw is None else str(raw)
+    if motion not in ("axial", "uniform_normal"):
+        raise ValueError("numerics.test_motion must be 'axial' or 'uniform_normal'")
+    return motion
 
 
 def _parse_test_source(raw: Any) -> TestSource | None:
@@ -118,9 +126,14 @@ def _parse_test_source(raw: Any) -> TestSource | None:
 
 def _numerics_from_dict(raw: dict[str, Any]) -> Numerics:
     known = {f.name for f in fields(Numerics)}
-    blob = {k: v for k, v in raw.items() if k in known and k != "test_source"}
+    blob = {
+        k: v
+        for k, v in raw.items()
+        if k in known and k not in ("test_source", "test_motion")
+    }
     test = _parse_test_source(raw.get("test_source")) if "test_source" in raw else None
-    return Numerics(**blob, test_source=test)
+    tm = _parse_test_motion(raw.get("test_motion")) if "test_motion" in raw else "axial"
+    return Numerics(**blob, test_source=test, test_motion=tm)
 
 
 def test_source_active(cfg: "Config") -> bool:
@@ -207,6 +220,11 @@ class Config:
         )
         if test_src is not None and geometry != "parametric":
             raise ValueError("numerics.test_source is allowed only with geometry='parametric'")
+        numerics = _numerics_from_dict(num_raw)
+        if numerics.test_motion != "axial" and geometry not in ("parametric", "step"):
+            raise ValueError(
+                "numerics.test_motion is allowed only with geometry='parametric' or 'step'"
+            )
         radiator_raw = data.get("radiator")
         if radiator_raw is None:
             if geometry not in ("parametric", "step"):
@@ -227,7 +245,7 @@ class Config:
             box=box,
             radiator=radiator,
             band=Band(**data.get("band", {})),
-            numerics=_numerics_from_dict(num_raw),
+            numerics=numerics,
             output=Output(**data.get("output", {})),
             geometry_spec=geometry_spec,
             geometry_sections=geometry_sections,

@@ -625,6 +625,8 @@ class GeomRecorder:
         )
         meta.attrs["n_planes"] = int(len(planes))
         meta.attrs["h_nominal"] = float(self.gg.h_nominal)
+        if self.cfg.numerics.test_motion != "axial":
+            meta.attrs["test_motion"] = str(self.cfg.numerics.test_motion)
         meta.create_dataset(
             "config_json",
             data=np.asarray(self.cfg.to_json(), dtype="S"),

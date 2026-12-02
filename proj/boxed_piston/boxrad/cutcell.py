@@ -711,6 +711,7 @@ def _accumulate_radiator(
     nz,
     a_cell,
     m_cell,
+    uniform_normal,
 ):
     poly_a = np.zeros((_MAX_POLY, 3), dtype=np.float64)
     poly_b = np.zeros((_MAX_POLY, 3), dtype=np.float64)
@@ -722,7 +723,10 @@ def _accumulate_radiator(
         v1 = vertices[i1]
         v2 = vertices[i2]
         _, fn0, fn1, fn2, _, _, _ = _tri_area_normal(v0, v1, v2)
-        edot = ere[0] * fn0 + ere[1] * fn1 + ere[2] * fn2
+        if uniform_normal:
+            edot = 1.0
+        else:
+            edot = ere[0] * fn0 + ere[1] * fn1 + ere[2] * fn2
         lo_x = min(v0[0], v1[0], v2[0])
         hi_x = max(v0[0], v1[0], v2[0])
         lo_y = min(v0[1], v1[1], v2[1])
@@ -1212,6 +1216,7 @@ def compute_fractions(geometry: Geometry | None, grid: Grid) -> Fractions:
     for rd in geometry.radiators:
         ere = rd.pose.R[:, 2]
         ere = ere / np.linalg.norm(ere)
+        uniform = rd.motion == "uniform_normal"
         a_c = np.zeros(ncell, dtype=_F64)
         m_c = np.zeros((ncell, 3), dtype=_F64)
         v = _snap_mesh(TriMesh(rd.vertices_world, rd.triangles), grid).vertices
@@ -1228,6 +1233,7 @@ def compute_fractions(geometry: Geometry | None, grid: Grid) -> Fractions:
             nz,
             a_c,
             m_c,
+            uniform,
         )
         mask = a_c != 0.0
         rad_cell.append(np.where(mask)[0].astype(_I64))
