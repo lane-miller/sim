@@ -1109,12 +1109,24 @@ def _triangle_area(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
     return 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
 
 
-def zrad_weighted(bem_mesh: BemMeshData, sol: NeumannBmResult) -> complex:
+def _driven_triangle_mask(bem_mesh: BemMeshData, driven: int = 0) -> np.ndarray:
+    """Triangles on radiator ``driven`` (``radiator_id == driven + 1``; 0 is rigid)."""
+    driven = int(driven)
+    tag = driven + 1
+    return np.asarray(bem_mesh.radiator_id, dtype=np.int32) == tag
+
+
+def zrad_weighted(
+    bem_mesh: BemMeshData,
+    sol: NeumannBmResult,
+    *,
+    driven: int = 0,
+) -> complex:
     """Dimensionless z from ``w_t A_t``-weighted mean radiator pressure / (ρ c v_n), e^{+jωt}."""
     p_el = np.asarray(sol.p_gf.evaluate_on_element_centers().ravel(), dtype=_C128)
-    rad = bem_mesh.radiator_id > 0
+    rad = _driven_triangle_mask(bem_mesh, driven)
     if not np.any(rad):
-        raise RuntimeError("zrad_weighted: no radiator triangles")
+        raise RuntimeError(f"zrad_weighted: no triangles for driven radiator {driven}")
     areas = _triangle_area(bem_mesh.vertices, bem_mesh.triangles)
     wt = bem_mesh.w_t[rad] * areas[rad]
     p_mean = np.sum(p_el[rad] * wt) / np.sum(wt)
@@ -1122,9 +1134,9 @@ def zrad_weighted(bem_mesh: BemMeshData, sol: NeumannBmResult) -> complex:
     return complex(to_plus_jwt(z_raw).item())
 
 
-def bem_radiator_s_eff(bem_mesh: BemMeshData) -> float:
-    """Weighted radiating area ``Σ w_t A_t`` on radiator triangles."""
-    rad = bem_mesh.radiator_id > 0
+def bem_radiator_s_eff(bem_mesh: BemMeshData, *, driven: int = 0) -> float:
+    """Weighted radiating area ``Σ w_t A_t`` on the driven radiator triangles."""
+    rad = _driven_triangle_mask(bem_mesh, driven)
     areas = _triangle_area(bem_mesh.vertices, bem_mesh.triangles)
     return float(np.sum(bem_mesh.w_t[rad] * areas[rad]))
 
@@ -1140,12 +1152,13 @@ def time_estimate_s(mesh: BemMeshData) -> float:
     return 125.0 * (int(mesh.n_tri) / 5120.0) ** 2
 
 
-def bem_mesh_to_grid(mesh: BemMeshData) -> object:
+def bem_mesh_to_grid(mesh: BemMeshData, *, driven: int = 0) -> object:
     import bempp_cl.api as bempp
 
     verts = np.asarray(mesh.vertices, dtype=_F64).T
     elems = np.asarray(mesh.triangles, dtype=np.int32).T
-    tags = np.where(mesh.radiator_id > 0, RADIATOR_TAG, BOX_TAG).astype(np.int32)
+    drive_tag = int(driven) + 1
+    tags = np.where(mesh.radiator_id == drive_tag, RADIATOR_TAG, BOX_TAG).astype(np.int32)
     return bempp.Grid(verts, elems, domain_indices=tags)
 
 
@@ -1156,23 +1169,26 @@ def solve(
     rho: float,
     c: float,
     vn_P0: float = 1.0,
+    driven: int = 0,
     rtol: float = _GMRES_RTOL,
     precision: BemPrecision = "double",
     log_numba_threads: bool = True,
 ) -> NeumannBmResult:
-    """Solve exterior Neumann BEM at ``f_hz`` with per-triangle ``w_t`` on radiators."""
+    """Solve exterior Neumann BEM; Neumann data on driven radiator triangles only."""
     import bempp_cl.api as bempp
 
     precision = _check_bem_precision(precision)
     c_dtype = _bem_complex_dtype(precision)
     k = 2.0 * math.pi * float(f_hz) / float(c)
     omega = k * float(c)
-    grid = bem_mesh_to_grid(bem_mesh)
+    grid = bem_mesh_to_grid(bem_mesh, driven=driven)
     space_p = bempp.function_space(grid, "P", 1)
     space_q = bempp.function_space(grid, "DP", 0)
     n_elem = grid.number_of_elements
     neumann_coeffs = np.zeros(n_elem, dtype=c_dtype)
-    rad_mask = bem_mesh.radiator_id > 0
+    rad_mask = _driven_triangle_mask(bem_mesh, driven)
+    if not np.any(rad_mask):
+        raise RuntimeError(f"solve: no triangles for driven radiator {int(driven)}")
     drive = 1j * omega * float(rho) * float(vn_P0) * bem_mesh.w_t[rad_mask]
     neumann_coeffs[rad_mask] = np.asarray(drive, dtype=c_dtype)
     neumann_fun = bempp.GridFunction(space_q, coefficients=neumann_coeffs)
@@ -1310,18 +1326,19 @@ def neumann_bm_from_p1(
     c: float,
     p1_coefficients: np.ndarray,
     vn_P0: float = 1.0,
+    driven: int = 0,
 ) -> NeumannBmResult:
     """Rebuild :class:`NeumannBmResult` from cached P1 coefficients (no re-solve)."""
     import bempp_cl.api as bempp
 
     k = 2.0 * math.pi * float(f_hz) / float(c)
     omega = k * float(c)
-    grid = bem_mesh_to_grid(bem_mesh)
+    grid = bem_mesh_to_grid(bem_mesh, driven=driven)
     space_p = bempp.function_space(grid, "P", 1)
     space_q = bempp.function_space(grid, "DP", 0)
     n_elem = grid.number_of_elements
     neumann_coeffs = np.zeros(n_elem, dtype=_C128)
-    rad_mask = bem_mesh.radiator_id > 0
+    rad_mask = _driven_triangle_mask(bem_mesh, driven)
     neumann_coeffs[rad_mask] = (
         1j * omega * float(rho) * float(vn_P0) * bem_mesh.w_t[rad_mask]
     )

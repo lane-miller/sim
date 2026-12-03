@@ -59,14 +59,15 @@ BEM_CACHE_DIR = SHOWCASE_OUT / "bem_cache"
 
 
 def h_mm_tag(h_mm: float) -> str:
-    """Filename token for grid spacing (5.0 → ``h5p0``, 2.5 → ``h2p5``)."""
+    """Filename token for grid spacing (5.0 → ``h5p0``, 2.5 → ``h2p5``, 1.6667 → ``h1p667``)."""
     h_mm = float(h_mm)
-    whole = int(round(h_mm))
-    frac = h_mm - whole
-    if abs(frac) < 1e-9:
+    q = int(round(h_mm * 1000.0))
+    whole = q // 1000
+    frac = q % 1000
+    if frac == 0:
         return f"h{whole}p0"
-    frac_d = int(round(frac * 10.0))
-    return f"h{whole}p{frac_d}"
+    frac_s = f"{frac}".rstrip("0")
+    return f"h{whole}p{frac_s}"
 
 
 def artifact_paths(case_stem: str, h_mm: float, *, out_dir: Path | None = None) -> tuple[Path, Path, Path]:
@@ -370,6 +371,11 @@ def bem_mesh_sha(bem: BemMeshData) -> str:
     return h.hexdigest()
 
 
+def fdtd_driven_radiator_index(cfg: Config) -> int:
+    """Radiator index driven in a standard single ``geomrun`` FDTD solve."""
+    return 0
+
+
 def bem_cache_path(
     case_id: str,
     mesh_sha: str,
@@ -380,6 +386,8 @@ def bem_cache_path(
     h_rad: float = BEM_H_RAD,
     bem_tol_m: float = BEM_TOL_M,
     bem_angular_deg: float = BEM_ANGULAR_DEG,
+    driven: int = 0,
+    n_radiators: int | None = None,
 ) -> Path:
     cache = cache_dir or BEM_CACHE_DIR
     payload = {
@@ -392,6 +400,8 @@ def bem_cache_path(
         "bem_tol_m": float(bem_tol_m),
         "bem_angular_deg": float(bem_angular_deg),
     }
+    if n_radiators is not None and int(n_radiators) > 1:
+        payload["driven"] = int(driven)
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:24]
     return cache / f"{case_id}_{digest}.npz"
 
@@ -447,10 +457,13 @@ def run_bem_frequency(
     after_solve: Callable[[complex, float], None] | None = None,
     reference_z: Callable[[float], complex] | None = None,
     cache_dir: Path | None = None,
+    driven: int | None = None,
 ) -> tuple[complex, NeumannBmResult, dict[str, Any]] | None:
     """Solve or load one BEM frequency; return None if over memory budget."""
     if geom_bem is None:
         geom_bem = bem_variant_geom(cfg, bem_tol_m=bem_tol_m, bem_angular_deg=bem_angular_deg)
+    driven_idx = fdtd_driven_radiator_index(cfg) if driven is None else int(driven)
+    n_radiators = len(geom_bem.radiators)
     h_target = h_target_from_frequency(f_hz, c, epw=epw, h_max=BEM_H_MAX)
     bem = mesh_from_geometry(geom_bem, f_hz, epw=epw, h_max=BEM_H_MAX, h_rad=h_rad)
     gb = memory_estimate(bem) / 1e9
@@ -479,6 +492,8 @@ def run_bem_frequency(
         h_rad=h_rad,
         bem_tol_m=bem_tol_m,
         bem_angular_deg=bem_angular_deg,
+        driven=driven_idx,
+        n_radiators=n_radiators,
     )
     sol: NeumannBmResult | None = None
     z_b: complex | None = None
@@ -498,6 +513,7 @@ def run_bem_frequency(
                     c=c,
                     p1_coefficients=p1_cache,
                     vn_P0=1.0,
+                    driven=driven_idx,
                 )
                 meta["from_cache"] = True
                 meta["assemble_s"] = 0.0
@@ -507,7 +523,7 @@ def run_bem_frequency(
             z_b = None
 
     if sol is None:
-        sol = solve(bem, f_hz, rho=rho, c=c, vn_P0=1.0)
+        sol = solve(bem, f_hz, rho=rho, c=c, vn_P0=1.0, driven=driven_idx)
         stats = sol.stats
         assert stats is not None
         meta["assemble_s"] = float(stats.assemble_s)
@@ -516,7 +532,7 @@ def run_bem_frequency(
             f"BEM f={f_hz:g} Hz  n_dof={stats.n_dofs}  "
             f"assemble={stats.assemble_s:.2f}s  solve={stats.solve_s:.2f}s"
         )
-        z_b = zrad_weighted(bem, sol)
+        z_b = zrad_weighted(bem, sol, driven=driven_idx)
         p1 = np.asarray(sol.p_gf.coefficients, dtype=_C128).ravel()
         save_c09_bem_cache(
             path,
@@ -532,7 +548,7 @@ def run_bem_frequency(
         print(f"BEM f={f_hz:g} Hz  cache hit  n_dof={meta['n_dof']}")
     assert z_b is not None
 
-    s_bem = bem_radiator_s_eff(bem)
+    s_bem = bem_radiator_s_eff(bem, driven=driven_idx)
     meta["s_ratio"] = s_bem / a_exact
     if reference_z is not None:
         z_an = reference_z(float(f_hz))
@@ -745,9 +761,20 @@ def save_simple_png(
 ) -> None:
     fig, ax = plt.subplots(figsize=(8, 4))
     if z_fdtd and freqs_fd:
-        ax.semilogx(freqs_fd, [abs(z_fdtd[f]) for f in freqs_fd], "o-", label="|z| FDTD")
+        ax.semilogx(
+            freqs_fd,
+            [abs(z_fdtd[f]) for f in freqs_fd],
+            linewidth=0.8,
+            label="|z| FDTD",
+        )
     if z_bem and freqs_bem:
-        ax.semilogx(freqs_bem, [abs(z_bem[f]) for f in freqs_bem], "s-", label="|z| BEM")
+        ax.semilogx(
+            freqs_bem,
+            [abs(z_bem[f]) for f in freqs_bem],
+            linestyle="None",
+            marker="s",
+            label="BEM (solved frequencies)",
+        )
     if analytic_curve is not None and f_analytic is not None:
         ax.semilogx(
             f_analytic,
