@@ -39,4 +39,5 @@ proj/boxed_piston/outputs/
 proj/boxed_piston/validation/results/bem_cache/
 proj/boxed_piston/showcase/out/
 *.egg-info/
-!proj/boxed_piston/configs/**/*.json
+!proj/boxed_piston/configs/**/*.json.claude/settings.local.json
+!.claude/settings.json

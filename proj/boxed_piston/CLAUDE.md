@@ -1,0 +1,12 @@
+# boxed_piston / boxrad conventions
+- Spec: docs/brief.md (current state only, no history). Task files: docs/tasks/step-NN.md.
+- Never edit boxrad/post/bem_mesher.py or tests/test_bem_mesher.py (verified reference; changes come from the planning chat).
+- Do not change kernel, CPML, or source semantics unless explicitly asked.
+- Time convention e^{+jωt}; numpy forward FFT as-is, no conjugation.
+- Time levels: after step(n), p is at (n+1)Δt and v at (n+½)Δt. Post code reads time arrays from the HDF5 file and never reconstructs them from n.
+- Scalar hygiene: use .item() or np.squeeze; no float() on arrays; helpers return scalars for scalar input and preserve the input dtype.
+- Tests: pytest, fast by default; mark anything over ~5 s with the slow marker. Tolerances on differences of nearly equal numbers are relative to the operands.
+- Python: /Users/lane/miniconda3/envs/simenv/bin/python. Run tests from sim/: python -m pytest proj/boxed_piston/tests/<file> -q
+- Validation scripts follow c01–c03: progress printouts, require_ram, results JSON via to_json_safe. Long runs: wrap main() in validation._common.keep_awake with per-iteration elapsed/ETA. FDTD HDF5 via validation._common.run_workdir; JSON/PNG under validation/results/; require_h5_disk before runs.
+- Showcase/gate scripts: one result file per gate, overwritten in place; BEM plotted as markers only.
+- Licensing: no new dependencies. Forbidden: GPL (gmsh, pymeshlab, CGAL tools), non-commercial licenses (Triangle, TetGen), bempp_cl.api.shapes.
