@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import json
 import math
 import re
@@ -130,9 +132,60 @@ class Result:
 
     @cached_property
     def config(self) -> Config:
-        """Run configuration as stored in ``/meta/config_json``."""
+        """Run configuration as stored in ``/meta/config_json``.
+
+        For STEP geometry with a relative part file, the part's ``file`` is
+        rewritten to the absolute path recorded in provenance (``/meta/geometry``),
+        so a rebuild does not depend on the current working directory. This
+        never raises: a missing or changed STEP file only warns, since callers
+        (e.g. ``config.air``) must stay usable without the STEP file present.
+        """
         raw = bytes(self._file()["meta/config_json"][()]).decode("utf-8")
-        return Config.from_json(raw)
+        cfg = Config.from_json(raw)
+        if cfg.geometry == "step":
+            self._fix_step_file_from_provenance(cfg)
+        return cfg
+
+    def _fix_step_file_from_provenance(self, cfg: Config) -> None:
+        from boxrad.geomconfig import StepPartSpec
+
+        spec = cfg.geometry_spec
+        if spec is None:
+            return
+        step_parts = [p for p in spec.parts if isinstance(p, StepPartSpec)]
+        if len(step_parts) != 1:
+            return
+        step_part = step_parts[0]
+        if Path(step_part.file).is_absolute():
+            return
+
+        meta = self._file().get("meta")
+        geom_grp = meta.get("geometry") if meta is not None else None
+        raw_prov = geom_grp.attrs.get("provenance_json") if geom_grp is not None else None
+        if raw_prov is None:
+            return
+        provenance = json.loads(raw_prov)
+        abs_path_str = provenance.get("path")
+        if not abs_path_str:
+            return
+        abs_path = Path(abs_path_str)
+
+        new_part = dataclasses.replace(step_part, file=str(abs_path))
+        new_parts = tuple(new_part if p is step_part else p for p in spec.parts)
+        cfg.geometry_spec = dataclasses.replace(spec, parts=new_parts)
+
+        if not abs_path.is_file():
+            warnings.warn(f"STEP file not found: {abs_path}", stacklevel=3)
+            return
+        expected_sha256 = provenance.get("sha256")
+        if expected_sha256:
+            actual_sha256 = hashlib.sha256(abs_path.read_bytes()).hexdigest()
+            if actual_sha256 != expected_sha256:
+                warnings.warn(
+                    f"STEP file sha256 mismatch (geometry rebuilt from current "
+                    f"file contents): {abs_path}",
+                    stacklevel=3,
+                )
 
     @cached_property
     def derived(self) -> Derived:

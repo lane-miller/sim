@@ -93,6 +93,12 @@ For a fuller script (plots of $z$, SPL, and polar patterns), see
 
 ## Changelog
 
+### 0.3.0
+
+- **STEP result rebuild:** `Result.config` rewrites a relative STEP file path
+  to the absolute path recorded in provenance, so geometry rebuilds from a
+  saved `.h5` no longer depend on the current working directory.
+
 ### 0.2.0
 
 - **Huygens decimation:** `derive` picks decimation $M$ from the analytic pulse
