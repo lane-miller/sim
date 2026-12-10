@@ -134,6 +134,46 @@ assert isinstance(summary, dict)
     _run_forbid_ocp_subprocess(body, cwd=tmp_path)
 
 
+def test_box_path_manifold3d_absent(tmp_path: Path) -> None:
+    out = tmp_path / "dry.h5"
+    body = f"""import sys
+from pathlib import Path
+
+sys.path.insert(0, {str(ROOT)!r})
+
+import boxrad  # noqa: F401
+from boxrad.runner import run
+
+summary = run(
+    Path({str(DEFAULT_CONFIG)!r}),
+    out_path=Path({str(out)!r}),
+    dry_run=True,
+    progress=False,
+)
+assert isinstance(summary, dict)
+assert "manifold3d" not in sys.modules, "manifold3d must not load on the box path"
+"""
+    _run_forbid_ocp_subprocess(body, cwd=tmp_path)
+
+
+def test_parametric_path_imports_clean() -> None:
+    pytest.importorskip("manifold3d")
+    cfg_path = ROOT / "configs" / "showcase" / "s3p_c09_parametric.json"
+    cfg_dir = cfg_path.parent
+    body = f"""import sys
+from pathlib import Path
+
+sys.path.insert(0, {str(ROOT)!r})
+
+from boxrad.config import Config
+from boxrad.geom.geometry import build_geometry
+
+cfg = Config.from_json(Path({str(cfg_path)!r}).read_text())
+build_geometry(cfg, config_dir=Path({str(cfg_dir)!r}))
+"""
+    _run_forbid_ocp_subprocess(body, cwd=ROOT)
+
+
 def test_geom_imports_clean(tmp_path: Path) -> None:
     pytest.importorskip("manifold3d")
     body = f"""import sys

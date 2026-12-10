@@ -9,21 +9,38 @@ dynamically loaded LGPL only (e.g. Open CASCADE via cadquery-ocp-novtk). Prefer
 in-house code when it can meet roughly 85% of the need. Record every new
 dependency in this file after verification.
 
-Verified: **2026-11-21**.
+Re-verified 2026-12-10 for boxrad 0.3.0.
 
 ## In use / planned
 
-| Package | Role | Extra | Version verified | License | Source URL | Notes |
-| --- | --- | --- | --- | --- | --- | --- |
-| numpy | Core numerics | (base) | 2.4.6 | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 | https://pypi.org/project/numpy/ | |
-| scipy | Core numerics; ``scipy.spatial.Delaunay`` (Qhull, bundled with scipy, permissive) in the BEM validation mesher | (base) | 1.17.1 | BSD-3-Clause | https://pypi.org/project/scipy/ | Qhull via SciPy for flat-patch imprint remeshing in ``boxrad/post/bem_ref.py`` |
-| numba | JIT kernels | (base) | 0.65.1 | BSD-2-Clause | https://pypi.org/project/numba/ | Pulls llvmlite |
-| llvmlite | LLVM bindings (via numba) | (base, transitive) | 0.47.0 | BSD-2-Clause AND Apache-2.0 WITH LLVM-exception | https://pypi.org/project/llvmlite/ | |
-| h5py | HDF5 I/O | (base) | 3.16.0 | BSD-3-Clause | https://pypi.org/project/h5py/ | |
-| matplotlib | Plotting / viz CLI | (base) | 3.10.9 | Matplotlib License (PSF-based, permissive) | https://pypi.org/project/matplotlib/ | |
-| manifold3d | Mesh booleans, manifold check, plane slices, polygon triangulation | `geom` | 3.5.5 | Apache-2.0 | https://github.com/elalish/manifold | No required runtime deps |
-| cadquery-ocp-novtk | STEP import only (Open CASCADE Python bindings) | `cad` | 8.0.1.1.0 | Apache-2.0 (bindings); OCCT LGPL-2.1-only WITH OCCT-exception-1.0 (bundled) | https://pypi.org/project/cadquery-ocp-novtk/ | Bundles OCCT 8.0.1 shared libraries (`libTK*.8.0.1`); wheel ships no OCCT license file. OCCT license CONFIRMED 2026-11-21: LGPL-2.1 with Open CASCADE Exception 1.0 (SPDX: LGPL-2.1-only WITH OCCT-exception-1.0), per OCCT repo tag V8_0_1 (`LICENSE_LGPL_21.txt`, `OCCT_LGPL_EXCEPTION.txt`). Exception requires prominent notice of OCCT use in supporting docs: satisfied by `NOTICE`. Re-verified 2026-11-28: 8.0.1.1.0 still latest on PyPI (uploaded 2026-10-05), Apache-2.0. |
-| bempp-cl | BEM validation reference | `bem` | 0.4.2 | MIT | https://pypi.org/project/bempp-cl/ | Validation only; never use `bempp_cl.api.shapes` (gmsh) |
+Direct dependencies:
+
+| Package | Extra | Installed version | License | Source |
+| --- | --- | --- | --- | --- |
+| numpy | base | 2.4.6 | BSD-3-Clause; wheels bundle OpenBLAS (BSD-3-Clause) and the GCC runtime (GPL-3.0-or-later WITH GCC-exception-3.1, use permitted from non-GPL code) | https://numpy.org/doc/stable/license.html |
+| scipy | base | 1.17.1 | BSD-3-Clause; bundled Qhull (Qhull license, BSD-like) backs scipy.spatial.Delaunay in bem_mesher; GCC runtime as numpy | https://github.com/scipy/scipy/blob/main/LICENSES_bundled.txt |
+| numba | base | 0.65.1 | BSD-2-Clause | https://github.com/numba/numba |
+| h5py | base | 3.16.0 | BSD-3-Clause (bundles HDF5, BSD-style) | https://pypi.org/project/h5py/ |
+| matplotlib | base | 3.10.9 | Matplotlib License (PSF-based) | https://matplotlib.org/stable/project/license.html |
+| manifold3d | `[geom]` | 3.5.5 | Apache-2.0, no required deps. 4.0.0 released 2026-12-09 (same license) not adopted; pinned <4 | https://pypi.org/project/manifold3d/ |
+| cadquery-ocp-novtk | `[cad]` | 8.0.1.1.0 | 8.0.1.1.0 (latest, released 2026-10-05). Apache-2.0 bindings; OCCT 8.0.1 LGPL-2.1 + OCCT-exception-1.0, used unmodified and dynamically loaded; NOTICE required. Bundled image/font libraries permissive or used under their non-GPL option | https://pypi.org/project/cadquery-ocp-novtk/ , https://github.com/Open-Cascade-SAS/OCCT |
+| bempp-cl | `[bem]` | 0.4.2 | 0.4.2 (latest). MIT. Validation only; never `bempp_cl.api.shapes` (gmsh) | https://bempp.com/ |
+
+Transitive dependencies:
+
+| Package | Pulled in by | Version | License |
+| --- | --- | --- | --- |
+| llvmlite | numba | 0.47.0 | BSD-2-Clause AND Apache-2.0 WITH LLVM-exception |
+| meshio | (validation path) | 5.3.5 | MIT |
+| pillow | matplotlib | 12.2.0 | MIT-CMU |
+| kiwisolver | matplotlib | 1.5.0 | BSD-3-Clause |
+| fonttools | matplotlib | 4.63.0 | MIT |
+| contourpy | matplotlib | 1.3.3 | BSD-3-Clause |
+| cycler | matplotlib | 0.12.1 | BSD-3-Clause |
+| pyparsing | matplotlib | 3.3.2 | MIT |
+| packaging | matplotlib | 26.2 | Apache-2.0 OR BSD-2-Clause |
+| python-dateutil | matplotlib | 2.9.0.post0 | Apache-2.0 OR BSD-3-Clause |
+| six | python-dateutil | 1.17.0 | MIT License |
 
 ### Libraries bundled in cadquery-ocp-novtk (unmodified, dynamically loaded; not used directly by boxrad)
 

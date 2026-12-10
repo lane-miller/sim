@@ -49,7 +49,7 @@ Allowed: MIT/BSD/Apache, or LGPL used as an unmodified, dynamically loaded libra
 
 | Package | Role | License | Extra |
 |---|---|---|---|
-| numpy, scipy, numba, h5py, matplotlib | Base | BSD-type | base |
+| numpy, scipy, numba, h5py, matplotlib | Base | BSD-type (matplotlib: PSF-based) | base |
 | manifold3d | Unions, holed-outline triangulation, STEP pairwise overlap | Apache-2.0 | `[geom]` |
 | cadquery-ocp-novtk 8.0.1.1.0 | STEP read and write, tessellation (OCP used directly, no CadQuery) | Apache-2.0 bindings; OCCT 8.0.1 LGPL-2.1 + Open CASCADE Exception 1.0 (NOTICE) | `[cad]` = `[geom]` + OCP |
 | bempp-cl 0.4.2 | BEM reference, validation only | MIT | `[bem]` |
