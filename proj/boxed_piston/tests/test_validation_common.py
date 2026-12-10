@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
 
 import validation._common as vc
+
+
+@pytest.fixture
+def _tmpdir_is_tmp_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    return tmp_path
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="keep_awake uses caffeinate on macOS")
@@ -27,7 +35,7 @@ def test_keep_awake_noop_off_darwin():
         pass
 
 
-def test_run_workdir_temp_removed():
+def test_run_workdir_temp_removed(_tmpdir_is_tmp_path: Path) -> None:
     seen: Path | None = None
     with vc.run_workdir("pytest_temp", keep=False) as wd:
         seen = wd
@@ -37,7 +45,7 @@ def test_run_workdir_temp_removed():
     assert not seen.exists()
 
 
-def test_run_workdir_temp_removed_on_exception():
+def test_run_workdir_temp_removed_on_exception(_tmpdir_is_tmp_path: Path) -> None:
     seen: Path | None = None
     with pytest.raises(RuntimeError):
         with vc.run_workdir("pytest_exc", keep=False) as wd:

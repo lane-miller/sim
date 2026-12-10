@@ -189,7 +189,7 @@ class Grid:
         return (i - 0.5 * n) * np.float32(self.h)
 
     def _build_box_geometry(self, cfg: Config) -> None:
-        """Origin at the radiator center; +z outward; box extends in −z (brief §1)."""
+        """Origin at the radiator center; +z outward; box extends in −z (brief_v0.2.md §1)."""
         d = self.derived
         gap = d.gap_cells
         c = self.cpml

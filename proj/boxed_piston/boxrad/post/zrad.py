@@ -214,7 +214,7 @@ def zrad_from_h5(
     use_taper: bool = True,
     time_shift_s: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return ``(f, z)`` with ``z = ⟨p⟩ / (ρ c V)`` (brief §1).
+    """Return ``(f, z)`` with ``z = ⟨p⟩ / (ρ c V)`` (brief_v0.2.md §1).
 
     Spectra use :func:`~boxrad.post.spectra.spectrum` (Δt-weighted sum at stored
     ``radiator/times_p``). ``V(f)`` is the spectrum of ``velocity_pulse`` at those

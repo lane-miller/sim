@@ -7,14 +7,25 @@ runs and use the results. For design rationale and method detail, see the
 [acs_lpm.md](acs_lpm.md).
 
 Contents: [Concepts](#a-concepts) · [Coordinates](#b-coordinate-system) ·
-[Config reference](#c-config-reference) · [Choosing numerics](#d-choosing-numerics) ·
-[Running](#e-running) · [Outputs (HDF5)](#f-outputs-hdf5-layout) ·
-[Result API](#g-result-api-reference) · [Conventions](#h-conventions) ·
-[Warnings and troubleshooting](#i-warnings-and-troubleshooting) · [Limits](#j-limits)
+[Config reference](#c-config-reference) ·
+[Geometry tags and the parametric front-end](#d-geometry-tags-and-the-parametric-front-end) ·
+[STEP front-end](#e-step-front-end) ·
+[Planes](#f-planes) · [Multiple radiators](#g-multiple-radiators) ·
+[Frames](#h-frames) · [Choosing numerics](#i-choosing-numerics) ·
+[Running](#j-running) · [Outputs (HDF5)](#k-outputs-hdf5-layout) ·
+[Result API](#l-result-api-reference) · [Conventions](#m-conventions) ·
+[Warnings and troubleshooting](#n-warnings-and-troubleshooting) · [Limits](#o-limits)
 
 ---
 
 ## a. Concepts
+
+**Geometry tags.** `geometry` selects the front-end that builds the body: `"box"`
+(default) and `"baffle"` are the v0.2 contract, unchanged. `"parametric"` builds
+the body from primitives in the config; `"step"` reads it from a STEP file. See
+[§d](#d-geometry-tags-and-the-parametric-front-end) and
+[§e](#e-step-front-end). A config has exactly one geometry tag and one source
+type (box, baffle, parts, or step) — they are not mixed.
 
 **Rigid piston.** The radiator is a flat region of one box face whose whole
 surface moves with the same normal velocity $v(t)$. That region is a circle, a
@@ -92,21 +103,25 @@ boxrad-plot configs/demo/demo_racetrack_box.json --face --no-show -o docs/img/fa
   where $w \times h_r$ is the radiator's bounding box and
   $W_\mathrm{bbox} \times H_\mathrm{bbox}$ its rounded size. `validate()`
   warns when this clip is positive and up to one cell, and it is an error
-  above one cell (see [§i](#i-warnings-and-troubleshooting)).
+  above one cell (see [§n](#n-warnings-and-troubleshooting)).
 
 ## c. Config reference
 
 A config is one JSON object. Sections map to the dataclasses in
 `boxrad/config.py`. Omitted sections or fields take the defaults below. **An
-unknown key inside a section raises `TypeError`**; unknown top-level keys
-(such as the `"_doc"` notes in `configs/default.json`) are ignored.
-`radiator` is required in JSON. All units are SI.
+unknown key inside a section raises `TypeError`**, except inside `numerics`,
+where an unknown key is dropped with a `UserWarning` naming it (see
+[§i](#i-choosing-numerics)); unknown top-level keys (such as the `"_doc"`
+notes in `configs/default.json`) are ignored. `radiator` is required in JSON
+for `geometry: "box"`/`"baffle"`; `parametric` and `step` use `parts` and
+`radiators` instead (see [§d](#d-geometry-tags-and-the-parametric-front-end)
+and [§e](#e-step-front-end)). All units are SI.
 
 ### Top level
 
 | Field | Type | Default | Meaning | Valid values |
 |---|---|---|---|---|
-| `geometry` | string | `"box"` | Box or infinite-baffle mode | `"box"`, `"baffle"` |
+| `geometry` | string | `"box"` | Geometry front-end | `"box"`, `"baffle"`, `"parametric"`, `"step"` |
 
 ### `air`
 
@@ -159,19 +174,20 @@ radiator-resolution limit on $h$.
 | `ppw` | float | — | 20.0 | Points per wavelength at `f_max`: $h \le \lambda_\mathrm{min}/$`ppw` | Realized ppw < 20 gives a warning |
 | `cells_across_radiator` | int | — | 10 | Minimum cells across $D_r$: $h \le D_r/$`cells_across_radiator` | — |
 | `h_override` | float or `null` | m | `null` | Fixed grid spacing. Bypasses the `ppw` and radiator rules (used by validation sweeps) | Warning whenever set |
-| `cfl_safety` | float | — | 0.99 | $\Delta t = $ `cfl_safety`$\cdot h/(c\sqrt3)$ | ≤ 1 (3-D CFL limit) |
+| `cfl_safety` | float | — | auto | Optional. $\Delta t = s\,h/(c\sqrt3)$ with resolved $s$ (0.99 on box/baffle and on parametric/STEP grids without cut cells; 0.7 when the grid has cut cells; a user value always wins) | ≤ 1 (3-D CFL limit) |
 | `gap_cells` | int or `null` | cells | `null` → 10 | Air cells between the box (or radiator bounding box) and the CPML | ≥ 5, because the Huygens surface at 3 cells needs 2 more (error otherwise); < 10 gives a warning |
 | `cpml_cells` | int | cells | 16 | CPML thickness | < 16 gives a warning |
 | `cpml_alpha_factor` | float | — | 1.0 | CPML frequency shift $\alpha = $ factor$\cdot\pi f_\mathrm{min}$ (1/s) | Keep small; brief: ≥ 100 degrades low-frequency Re z |
 | `cpml_m` | float | — | 3.0 | Polynomial grading order of $\sigma$ and $\kappa$ | — |
 | `cpml_R` | float | — | 1e-6 | Design normal-incidence reflection; $\sigma_\mathrm{max} = -(m+1)c\ln R/(2L)$ | 0 < R < 1 |
 | `cpml_kappa_max` | float | — | 1.0 | CPML $\kappa_\mathrm{max}$ | ≥ 1 |
-| `cell_budget` | int | cells | 60,000,000 | Maximum total grid cells (including gap and CPML) at the chosen $h$ | Exceeding it is an error, reported by the dry run too (see [§i](#i-warnings-and-troubleshooting)) |
+| `cell_budget` | int | cells | 60,000,000 | Maximum total grid cells (including gap and CPML) at the chosen $h$ | Exceeding it is an error, reported by the dry run too (see [§n](#n-warnings-and-troubleshooting)) |
 | `pulse_db` | float | dB | −40.0 | Pulse spectrum level at `pulse_f_factor`·`f_max` | < 0 |
 | `pulse_f_factor` | float | — | 1.2 | See `pulse_db` | > 1 |
 | `alias_rejection_db` | float | dB | 100.0 | Huygens decimation: worst alias partner $|S(f_a)|/|S(f_\mathrm{max})|$ limit (analytic pulse spectrum) | > 0 |
 | `decimation_override` | int or `null` | — | `null` | Force Huygens/surface decimation $M$ (validation sweeps) | ≥ 1 |
-| `n_transits` | float | — | 3.0 | Run length in box transits (see [§d](#d-choosing-numerics)) | Raise it if the tail warning appears; the shipped validation and demo configs use 14 |
+| `n_transits` | float | — | 3.0 | Run length in box transits (see [§i](#i-choosing-numerics)) | Raise it if the tail warning appears; the shipped validation and demo configs use 14 |
+| `drive_radiators` | list of string or `null` | — | `null` → all | Parametric/STEP: subset of radiator names to drive, besides radiator 0 (always added automatically); see [§g](#g-multiple-radiators) | Each name must exist in `radiators` |
 | `min_edge_cells` | int | cells | 3 | Minimum clearance between the radiator outline and any face edge (box mode) | Smaller clearance is an error |
 
 The Huygens surface offset is fixed at 3 cells and has no config key. Its time
@@ -274,7 +290,294 @@ Other shipped configs: `configs/demo/demo_circle_box.json` (offset circle on
 a 0.3×0.4×0.25 m box) and `configs/demo/demo_coarse_circle.json` (the same
 system at 6 cells across, using `h_override`).
 
-## d. Choosing numerics
+## d. Geometry tags and the parametric front-end
+
+`geometry` is a string tag: `"box"` (default) | `"baffle"` | `"parametric"` |
+`"step"`. Box and baffle keep the v0.2 contract exactly (same fields, same
+output). Parametric and STEP build an arbitrary body and support multiple
+radiators and rigid planes.
+
+**Parametric (`"parts"` / `"radiators"`).** `parts` is a list of primitive
+solids, combined by union:
+
+| Primitive | Params | Notes |
+|---|---|---|
+| `box` | `size: [sx, sy, sz]` | Axis-aligned box in its local frame |
+| `cylinder` | `d`, `length` | Axis along local +z |
+| `sphere` | `d` | — |
+
+Each part entry also takes a pose: `position` (required), optional `normal`
+(local +z, default `[0, 0, 1]`) and `x_axis` (default: world x projected onto
+the plane, or world y if nearly parallel to `normal`). Parts may be **disjoint**
+(a product above a platform) or **touching** (face to face); either is allowed.
+Parts that overlap through solid volume are not: fuse them into one part
+instead (box/baffle legacy behavior is unaffected).
+
+`radiators` is a list of flat shapes placed by the same pose convention:
+
+| Shape | Params | Optional |
+|---|---|---|
+| `rect` | `w`, `h` | `hole` (one of the shapes below, no nested hole) |
+| `circle` | `d` | `hole` |
+| `racetrack` | `w`, `h` (requires `w ≥ h`) | `hole` |
+| `ellipse` | `a`, `b` (semi-axes) | `hole` |
+
+A radiator must seat flush on a flat face of the solid (the seating check,
+§2.6 of `design.md`): sampled just inside the face it must be inside the
+solid, and just outside it must be outside. A radiator that overhangs an edge
+or a curved face fails this check.
+
+**Example — box via the parametric path**
+(`configs/showcase/s3p_c09_parametric.json`, the parametric form of the C9 box
+case):
+
+```jsonc
+{
+  "geometry": "parametric",
+  "parts": [
+    {
+      "box": {"size": [0.2, 0.15, 0.25]},
+      "position": [-0.03, -0.02, -0.125],
+      "normal": [0.0, 0.0, 1.0],
+      "x_axis": [1.0, 0.0, 0.0]
+    }
+  ],
+  "radiators": [
+    {
+      "name": "radiator",
+      "rect": {"w": 0.08, "h": 0.06},
+      "position": [0.0, 0.0, 0.0],
+      "normal": [0.0, 0.0, 1.0],
+      "x_axis": [1.0, 0.0, 0.0]
+    }
+  ]
+}
+```
+
+**Example — a cylinder with a circular driver**
+(`configs/showcase/s1_cylinder.json`):
+
+```jsonc
+{
+  "geometry": "parametric",
+  "parts": [
+    {
+      "cylinder": {"d": 0.2, "length": 0.3},
+      "position": [0.0, 0.0, -0.15],
+      "normal": [0.0, 0.0, 1.0]
+    }
+  ],
+  "radiators": [
+    {
+      "name": "driver",
+      "circle": {"d": 0.13},
+      "position": [0.0, 0.0, 0.0],
+      "normal": [0.0, 0.0, 1.0]
+    }
+  ]
+}
+```
+
+**Example — two disjoint parts (speaker on an offset platform)**
+(`configs/showcase/s5_platform.json`): the box and the slab are separate,
+non-overlapping `box` parts with a real air gap between them.
+
+```jsonc
+"parts": [
+  {
+    "box": {"size": [0.20, 0.25, 0.30]},
+    "position": [0.0, 0.0, 0.15],
+    "normal": [0.0, 0.0, 1.0]
+  },
+  {
+    "box": {"size": [0.40, 0.35, 0.03]},
+    "position": [0.06, 0.0, -0.015],
+    "normal": [0.0, 0.0, 1.0]
+  }
+]
+```
+
+## e. STEP front-end
+
+```jsonc
+"parts": [{"step": {"file": "...", "solid_parts": ["speaker", "platform"],
+                    "placement": {...}, "deflection_m": ...}}],
+"radiators": [{"name": "woofer", "part": "woofer_skin", "axis": [...], "motion": "axial"}]
+```
+
+- `step.file`: a STEP path. Relative paths resolve against the config file's
+  own folder (`Config.source_dir`), never the working directory; a config
+  built with `from_dict` and no `source_dir` raises if `file` is relative.
+- `step.solid_parts`: names of the solids to use as the body (case-insensitive,
+  matched against instance or prototype name in the STEP file). Parts touching
+  face to face are unioned; disjoint parts (e.g. a platform) are kept separate.
+  Overlapping solids raise `ValueError` naming both parts.
+- `step.placement` (optional): `{position, normal, x_axis}`, the pose of the
+  CAD frame in world coordinates (default identity). Signed-axis `normal`/
+  `x_axis` keep axis-aligned faces exactly on grid planes.
+- `step.deflection_m` (optional): tessellation linear deflection in meters
+  (angular deflection is fixed at 5°).
+- `radiators[].part`: the name of a thin skin part (flat or 3-D) on the body.
+  `axis` is required only for a non-planar (3-D) radiator whose rim is not
+  planar; otherwise the rim-plane normal is used. `motion` defaults to
+  `"axial"`.
+- Unused leaves (named in `solid_parts` or as a radiator `part` but not found,
+  or present in the file but never referenced) are ignored with a warning.
+
+The full modeling recipe for building a compatible STEP file in Onshape is
+below — read it before exporting a model.
+
+## Preparing a STEP model in Onshape
+
+boxrad reads one STEP file with named parts: one or more rigid solids, plus one thin "skin" part per radiator.
+
+**Solids**
+- Model the product (and any platform) as closed solids. Any length unit works; boxrad records the declared unit. The bounding box must be between 1 mm and 10 m.
+- Model z up if you can. `placement` with signed-axis `normal`/`x_axis` keeps axis-aligned faces exactly on grid planes.
+- Parts listed in `solid_parts` must not overlap. Parts touching face to face are unioned; disjoint parts (a product above a platform) are kept separate. To join features, Boolean-union them into one part.
+- Edge or tangent contact (e.g. a cylinder resting on a flat face) is rejected. Either fuse with a real overlap or embed the feature.
+- Keep features, gaps and walls at least 3 grid cells (3h). A radiator facing a surface needs at least 5h clearance.
+
+**Flat radiator on a flat face**
+1. Sketch the radiator outline on the face. Concentric holes are allowed.
+2. Extrude it outward about 0.1 mm as a **new part** (not added to the solid). Name it, e.g. `woofer_skin`.
+3. The whole outline must lie on that face: no overhang past an edge or onto a curved surface.
+
+**Flat radiator on a curved face (boss)**
+Add a flat boss to the solid, then put the skin on the boss face. For a box boss of tangential width $w_y$ and thickness $t_{\text{boss}}$ on a cylinder of radius $r$, the boss must reach below the cylinder across its whole footprint, or an air wedge forms under it:
+$$x_{\text{in}}\le\sqrt{r^2-(w_y/2)^2}-2\ \text{mm},\qquad x_{\text{out}}=r+t_{\text{boss}}.$$
+Union the boss into the solid. The dry run reports the boss margin (outline to face edge).
+
+**3-D radiator (dome or cone)**
+1. Model the dome or cone surface as part of the solid.
+2. Split the solid's faces along the radiator rim (Split, face mode), so that every face is either entirely radiator or entirely not. A face that is only partly covered gives "split the face along the radiator rim in CAD".
+3. Thicken the radiating faces outward about 0.1 mm as a **new part**, and name it.
+4. A planar rim sets the motion axis automatically. Otherwise give `axis` in the config. Depth below 3h gives a warning (the radiator acts flat).
+
+**Export**
+- Export the Part Studio (or assembly) as one STEP file. Part names become the names boxrad matches (case-insensitive).
+- Config: `solid_parts` lists the solids; each radiator's `part` names its skin. Unused parts are ignored with a warning.
+- A relative `file` path resolves against the config file's folder.
+- Always run `boxrad-run --dry-run` and `boxrad-plot --geometry` before a full run.
+
+## f. Planes
+
+`environment.planes` adds axis-aligned rigid infinite planes — a floor, a
+wall, or both — at most **one per axis**, combinable with any parametric or
+STEP geometry:
+
+```jsonc
+"environment": {
+  "planes": [
+    {"axis": "z", "side": "-", "offset": 0.0},
+    {"axis": "y", "side": "-", "offset": -0.425}
+  ]
+}
+```
+
+Each plane is `{axis: "x"|"y"|"z", side: "-"|"+", offset}`: the domain is
+rigid beyond `axis = offset` on the named side. A floor at `z = 0` (solid
+below) is `{"axis": "z", "side": "-", "offset": 0.0}`; `configs/showcase/
+s2_bookshelf.json` adds a rear wall 0.425 m behind as well (floor + wall,
+a corner-like case). A solid may touch a plane but not cross it by more than
+a small tolerance; two planes on the same axis are rejected. Rigid sides have
+no CPML and no air gap: the domain ends exactly at the plane.
+
+`field()`, `directivity()` and `directivity_index()` account for planes by
+image sources (exact for rigid planes); points or directions behind a plane
+raise `ValueError` (`directivity` instead returns NaN there with
+`allow_masked=True`). `Result.planes` lists the configured planes from file
+metadata.
+
+Baffle mode (`geometry: "baffle"`) already models an infinite plane at
+`z = 0` and does not accept `environment.planes` or extra `radiators`.
+
+## g. Multiple radiators
+
+Only **one radiator is driven per run** (every other radiator is rigid), so N
+radiators need N runs. `boxrad-run` writes **one HDF5 file per driven run**,
+all siblings in the same output folder:
+
+- `out.h5` — radiator 0's run. This is the **legacy view**: identical layout
+  to a v0.2 single-radiator file, so every v0.2 post-processing call works on
+  it unchanged.
+- `out.r{j}_{name}.h5` — radiator `j`'s run, one file per other driven
+  radiator.
+
+Radiator 0 is always driven. `numerics.drive_radiators` (a list of radiator
+names) selects which other radiators also get their own run; by default all
+of them do. `out.h5`'s `run_files_json` attribute lists the sibling file
+names in radiator order (`null` for an undriven radiator).
+
+**Example** (`configs/showcase/s5_platform.json`, two radiators on one body):
+
+```jsonc
+"radiators": [
+  {
+    "name": "woofer",
+    "circle": {"d": 0.13},
+    "position": [0.0, 0.125, 0.10],
+    "normal": [0.0, 1.0, 0.0]
+  },
+  {
+    "name": "tweeter",
+    "circle": {"d": 0.025},
+    "position": [0.0, 0.125, 0.25],
+    "normal": [0.0, 1.0, 0.0]
+  }
+]
+```
+
+With `numerics.drive_radiators: ["tweeter"]`, both `woofer` and `tweeter` are
+driven (radiator 0 is added automatically, with a printed note), producing
+`out.h5` (woofer) and `out.r1_tweeter.h5` (tweeter).
+
+**Reading the results** (`Result`, opened on any one file of the set):
+
+- `names` — radiator names in config order.
+- `driven_index` — which radiator this particular file drives.
+- `S_list` — discretized radiator areas `(N,)` in m².
+- `.radiator(i | name)` — opens (and caches) the sibling `Result` that drives
+  radiator `i`; raises if that radiator was never driven.
+- `Z_matrix(f)` — mutual acoustic impedance `(n_f, N, N)`; column `j` comes
+  from the file driving radiator `j`, undriven columns are NaN. Recorded but
+  **unvalidated** (`mutual_status = "recorded_unvalidated"`).
+- `field_sum(points, f, U)` — superposed pressure
+  $p = \sum_j (U_j/S_j)\,H_j$ at `points`, from volume velocities `U` (shape
+  `(N,)` or `(n_f, N)`); each `H_j` is evaluated on radiator `j`'s own file in
+  the world frame. Raises if `U` asks for a radiator that was not driven.
+
+Run time and output size scale with the number of driven radiators; the dry
+run reports per-run and total estimates.
+
+## h. Frames
+
+Box and baffle files have an identity pose (world ≡ v0.2 local frame), so
+this section does not change their output. Parametric and STEP files have a
+real world frame, with each radiator at its own pose in it.
+
+- **World frame:** grid axes = world axes, as written in the config (part and
+  radiator `position`/`normal`/`x_axis`). Stored Huygens data, probes, and
+  `environment.planes` are all in this frame.
+- **Local frame (default):** radiator-0's frame — origin at its center, `+z`
+  along its outward normal, `+x` along its stored `x_axis`. `field()`,
+  `directivity()` and `directivity_index()` take `frame="local"|"world"`;
+  `Result(path, frame=...)` sets the default used when the keyword is
+  omitted. The default is `"local"` except for a parametric file with **no**
+  radiators (the hidden validation test-source case), where it is `"world"`.
+- Local-frame directivity re-phases to radiator 0's center and rotates into
+  its frame, so a box file's local-frame output is identical to v0.2.
+- `field_sum` always evaluates each sibling file in the world frame
+  internally; its own `frame=` keyword only chooses the frame of the
+  `points` you pass in.
+- `inside(points, frame=...)` and `poses` (the `(R, t)` of every radiator,
+  world frame) follow the same convention.
+
+**Gate scripts and anything comparing against a world-frame analytic
+reference must pass `frame="world"` explicitly** — the default stays
+`"local"` for compatibility with box/baffle code.
+
+## i. Choosing numerics
 
 **Grid spacing.**
 
@@ -284,7 +587,8 @@ $$h = \min\!\left(\frac{\lambda_\mathrm{min}}{\mathrm{ppw}},\ \frac{D_r}{\texttt
 `cell_budget`, validation fails (there is no automatic coarsening): raise $h$
 (lower `cells_across_radiator` or `ppw`, or set `h_override`), lower
 `f_max`, or raise `cell_budget` if RAM allows. The time step is
-$\Delta t = 0.99\,h/(c\sqrt3)$.
+$\Delta t = s\,h/(c\sqrt3)$, where $s$ is the resolved `cfl_safety`.
+When the key is omitted, $s$ is 0.99 unless the grid has cut cells, in which case $s = 0.7$.
 
 - **ppw (default 20) controls dispersion.** For a baffled circle in C8 at
   ppw 20, $\max|z - z_\mathrm{ref}| = 0.0102$ at $f_\mathrm{max}$ (gate
@@ -292,7 +596,7 @@ $\Delta t = 0.99\,h/(c\sqrt3)$.
   $(f/f_\mathrm{max})^2 (20/\mathrm{ppw})^2$. The C8 box self-convergence
   (Richardson $p = 2.26$) puts far-field directivity within 0.08 dB of the
   extrapolated result at $kL = 2, 5, 10$. Phase lag accumulates with path
-  length: about 1°/λ on axis at ppw 20 (brief, C2).
+  length: about 1°/λ on axis at ppw 20 (brief_v0.2.md, C2).
 - **cells across the radiator (default 10) controls the near-field and
   edge error.** For a circle in C7 ($ka \le 1.5$),
   $\max|z - z_\mathrm{ref}| = 0.0126$, $0.0065$, and $0.0029$ at 6, 10, and
@@ -331,16 +635,25 @@ run peak. If it exceeds −60 dB a warning is printed; increase `n_transits`.
 | `output_bytes_est` | Uncompressed HDF5 payload estimate [MB] |
 | `wall_time_s_est` | $n_\mathrm{steps}\cdot$cells / (375 M cell-updates/s), the C1 envelope without recording |
 | `zrad_source` | Always `fdtd` |
-| `geometry` | `box` or `baffle` |
+| `geometry` | `box`, `baffle`, `parametric`, or `step` |
 | `box_dims` | Realized box size (box mode), noting any snapping |
 
-Warnings are printed before the summary (see [§i](#i-warnings-and-troubleshooting)).
+Warnings are printed before the summary (see [§n](#n-warnings-and-troubleshooting)).
 Config errors (for example, a domain over `cell_budget`) are reported as
 `error: …` instead of the summary, with exit code 1.
 
+On parametric and STEP geometry, the dry run also prints a geometry report
+(`boxrad/report.py`): per-radiator S_exact/S_grid, normal, clearance
+(warning below 5 cells) and, for mesh3d radiators, depth; grid cut/floored
+cell counts, minimum raw β, and the floor bias `δ_eq/h` with status `OK`
+(≤ 0.02) or `CHECK`; the resolved `cfl_safety` and whether it came from the
+user, the box/baffle default, or the cut-cell auto rule. `boxrad-run CONFIG
+--dry-run --json OUT.json` writes this report as JSON instead of (or beside)
+printing it.
+
 **Memory, disk, and time.** The C9 case (`configs/c09_box.json`) runs in
 about 6–7 s and produces about 16 MB on an M1 with 8 GB. Larger systems
-follow the brief §4 envelope, measured with C1 at about 375 M
+follow the brief_v0.2.md §4 envelope, measured with C1 at about 375 M
 cell-updates/s:
 
 | Box | f_max at 20 ppw | Cells | Est. RAM | Projected run time |
@@ -354,7 +667,7 @@ Disk use is dominated by the Huygens and box-surface records: about
 $n_\mathrm{steps}/M \times (8 N_\mathrm{huygens} + 4 N_\mathrm{box})$ bytes,
 before gzip. Run the dry run first.
 
-## e. Running
+## j. Running
 
 ### `boxrad-run`
 
@@ -398,7 +711,7 @@ with its shape and dtype; and the file size.
 ### `boxrad-plot`
 
 ```
-boxrad-plot CONFIG_OR_H5 [-o PNG] [--no-show] [--huygens] [--face]
+boxrad-plot CONFIG_OR_H5 [-o PNG] [--no-show] [--huygens] [--face] [--geometry] [--slice X,Y,Z] [--h H]
 ```
 
 | Flag | Effect |
@@ -407,7 +720,14 @@ boxrad-plot CONFIG_OR_H5 [-o PNG] [--no-show] [--huygens] [--face]
 | `-o, --output PNG` | Also save the figure (150 dpi) |
 | `--no-show` | Do not open a window (use with `-o`) |
 | `--huygens` | Overlay the Huygens patch centers in 3-D |
-| `--face` | Only the front-face mesh panel |
+| `--face` | Only the front-face mesh panel (box/baffle) |
+| `--geometry` | Parametric/STEP voxel view **from the JSON config**, no HDF5 required: three axis slices (cell state, floored cells, radiator markers, mesh sections, gap/CPML outlines) plus a 3-D wetted-point view |
+| `--slice X,Y,Z` | With `--geometry`: slice point in meters (default: radiator 0, the hidden test source, or the bbox center) |
+| `--h H` | With `--geometry`: override `numerics.h_override` for a quick coarse/fine look |
+
+Run `boxrad-plot CONFIG.json --geometry` on a parametric or STEP config before
+a full run, alongside `boxrad-run --dry-run`, to check the body, radiator
+placement and clearance visually.
 
 ### Python
 
@@ -429,7 +749,7 @@ $|p| > 10^9$ Pa). Warnings go to stderr.
 `proj/boxed_piston/outputs/<config stem>.h5` (`run.h5` for a `Config`
 object). Parent directories are created.
 
-## f. Outputs (HDF5 layout)
+## k. Outputs (HDF5 layout)
 
 One file per run. Notation: $n_s$ = `n_steps`; $n_d$ = decimated samples
 $= \lceil n_s/M\rceil$; $N_h$, $N_b$, and $N_p$ are the numbers of Huygens
@@ -469,7 +789,7 @@ velocity pulse. Time arrays are in s.
 Large datasets are gzip-compressed and written in chunks during the run.
 `boxrad-info` lists the actual shapes.
 
-## g. Result API reference
+## l. Result API reference
 
 ```python
 from boxrad import Result
@@ -498,6 +818,30 @@ argument returns the stored table and is never checked.
 | `S_grid` | float | m², $h^2\sum w$ |
 | `summary()` | str | Multi-line text |
 | `close()` | — | Closes the file; also called on `with` exit |
+| `names` | `list[str]` | Radiator names, config order (`["radiator"]` for schema-1 / box / baffle) |
+| `driven_index` | `int` | Which radiator this file drives |
+| `S_list` | `(N,)` float64 | Discretized radiator areas, m² |
+| `poses` | `list[(R, t)]` | Per-radiator world rotation and translation |
+| `planes` | `list[dict]` | Configured `environment.planes`, empty if none |
+
+**Multiple radiators** ([§g](#g-multiple-radiators)): `.radiator(i | name) →
+Result` opens (and caches) the sibling file driving radiator `i`, or raises
+`ValueError`/`FileNotFoundError`. `Z_matrix(f, *, allow_out_of_band=False) →
+(n_f, N, N)` complex128 is the raw mutual acoustic impedance (NaN for
+undriven columns; `mutual_status = "recorded_unvalidated"`). `field_sum(points,
+f, U=None, *, frame=None, allow_out_of_band=False) → (n_f, n_pts)` complex128
+is the world-frame superposition $p=\sum_j(U_j/S_j)H_j$; `U=None` means 1
+m³/s on every driven radiator.
+
+**Frames** ([§h](#h-frames)): `field`, `directivity` and `directivity_index`
+take `frame="local"|"world"` (default `Result.frame_default`, itself set by
+`Result(path, frame=...)`). `inside(points, *, frame=None) → (n_pts,)` bool
+is true inside the solid or behind a rigid plane.
+
+**Surface accessors** (parametric/STEP; complement `surface_p`):
+`surface_normals(...)`, `surface_areas() → (n_pts,)` m², and
+`surface_area_vectors(...) → (n_pts, 3)` m² give the wetted-cell geometry
+behind each `surface_p` point.
 
 **`z(f=None, *, allow_out_of_band=False) → (f_hz, z)`**: `f_hz` is float64
 `(n_f,)`, and `z` is complex128 `(n_f,)`, dimensionless. With `f=None` it
@@ -522,7 +866,7 @@ m).
 
 - `per="velocity"` (default) returns $H = p/v$ in Pa/(m/s).
   `per="volume_velocity"` returns $H_U = p/U = H/S_\mathrm{grid}$ in
-  Pa/(m³/s), with $U = S_\mathrm{grid} v$ (see [§h](#h-conventions)).
+  Pa/(m³/s), with $U = S_\mathrm{grid} v$ (see [§m](#m-conventions)).
 - Points outside the Huygens surface use KH on the stored Huygens data. This
   is exact up to discretization at any distance, so the near field is
   included. Box and baffle mode both use a chunked, vectorized KH kernel.
@@ -566,7 +910,7 @@ baffled piston). The quadrature is the pure function
 `boxrad.post.directivity.di_from_pattern(pattern_fn, half_space, n_theta,
 n_phi)`, which can also be applied to any pattern of your own.
 
-## h. Conventions
+## m. Conventions
 
 After finalize, `boxrad-info` prints the canonical `/meta/conventions` string
 (also from `conventions_text` in `boxrad/post/finalize.py`):
@@ -604,7 +948,7 @@ After finalize, `boxrad-info` prints the canonical `/meta/conventions` string
   at $(n+1)\Delta t$ and $v$ at $(n+\tfrac12)\Delta t$. Post-processing reads
   the stored time arrays.
 
-## i. Warnings and troubleshooting
+## n. Warnings and troubleshooting
 
 Warnings are printed to stderr as `warning: …` and the run continues.
 
@@ -612,7 +956,7 @@ Warnings are printed to stderr as `warning: …` and the run continues.
 |---|---|---|
 | `ka=… > 10 at f_max=… Hz` | $f_\mathrm{max}$ is beyond the rigid-piston regime ($a = D_r/2$) | Lower `f_max`, or accept that a real cone has broken up there |
 | `baffle mode: radiator offset (…) clips the radiator outline by … cells (S_grid slightly below S)` | Baffle mode with an offset that clips the outline by at most one cell (sub-cell offsets as in C7). The same message names "rounding of the radiator bounding box" when a centered radiator's rounded bounding box is slightly smaller than the outline | Use `x_c = y_c = 0` unless you are testing sub-cell offsets; $S_\mathrm{grid}$ already accounts for the clipped area |
-| `realized … points per wavelength < default 20` | $h$ is coarser than $\lambda_\mathrm{min}/20$ (low `ppw` or a large `h_override`) | Expect larger dispersion error near $f_\mathrm{max}$ ([§d](#d-choosing-numerics)) |
+| `realized … points per wavelength < default 20` | $h$ is coarser than $\lambda_\mathrm{min}/20$ (low `ppw` or a large `h_override`) | Expect larger dispersion error near $f_\mathrm{max}$ ([§i](#i-choosing-numerics)) |
 | `box dimensions ignored in baffle geometry mode` | `box` is set while `geometry` is `"baffle"` | Remove `box` or switch to box mode |
 | `box W=… mm outside 10–600 mm range` (also H, D) | Outside the intended range | The run works. Check cost (large) or resolution (small) |
 | `box aspect ratio … > 4` | Longest/shortest side > 4 | The run works, outside the intended range |
@@ -645,24 +989,36 @@ Errors stop the run (`ValueError`; the CLI prints `error: …` and exits 1):
 | `surface_p point … is … m from the nearest box patch (limit h=…)` | Use points on the box faces |
 | `HDF5 has no box_surface group (baffle geometry)` | `surface_p` is box mode only |
 
-## j. Limits
+## o. Limits
 
 - **Rigid piston only:** uniform normal velocity. No cone modes, surround,
   dust cap, or velocity profile.
-- **Single radiator** per run, flush (not recessed or domed), on the +z face.
-- **Rigid box:** no wall vibration. The box interior is not modeled as a
-  cavity. Because $v_n$ on the radiator is prescribed, the interior air
-  cannot affect any output, and no interior quantity is reported. Front-side
-  radiation only; enclosure compliance and rear or port radiation must be
+- **One radiator driven per run.** Box/baffle have exactly one radiator, flush
+  on the +z face. Parametric/STEP support N radiators, each flat (any
+  orientation) or 3-D (dome/cone from STEP), but each run drives only one;
+  N radiators need N runs (one file per run, [§g](#g-multiple-radiators)).
+  Mutual coupling between radiators is recorded but unvalidated.
+- **Rigid body:** no wall vibration, no interior cavity acoustics, no ports.
+  Because $v_n$ on a radiator is prescribed, the interior air cannot affect
+  any output, and no interior quantity is reported. Radiation is from the
+  exterior only; enclosure compliance and rear or port radiation must be
   modeled elsewhere.
 - **Linear, lossless air.** No viscous or thermal losses, no nonlinearity.
+- **Minimum feature size ≈ 3 cells (3h):** walls, gaps and slots thinner
+  than this are poorly resolved; a wall thinner than about 2h may leak. The
+  thin-wall leak detector raises on any confirmed thin-wall cell (parametric
+  and STEP). A radiator facing a surface needs at least 5h clearance
+  (warning below that, from the dry run's clearance check).
+- **BEM is a validation-only reference**, never a runtime fallback or
+  automatic cross-check; it is invoked explicitly through the validation
+  scripts, not through `boxrad-run`.
 - **Frequencies outside $[f_\mathrm{min}, f_\mathrm{max}]$ are
   unsupported.** `Result` methods raise unless `allow_out_of_band=True`.
 - **Edge reactance:** about 1.5–2.6 % excess Im z at 10–12 cells across the
   short side (C9). It decreases with `cells_across_radiator`.
 - **Dispersion:** about 1 % $|\Delta z|$ at $f_\mathrm{max}$ for ppw 20
   (C8), with an axis phase lag of about 1°/λ. Over long KH paths at the band
-  top the far-field phase error accumulates (brief §8: about 35–42° over
+  top the far-field phase error accumulates (brief_v0.2.md §8: about 35–42° over
   600 mm at 20 kHz).
 - **Fixed offsets:** the Huygens offset is 3 cells. In baffle mode, keep
   the radiator centered: offsets that clip the mask warn (≤ 1 cell) or are

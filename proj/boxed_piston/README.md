@@ -1,11 +1,15 @@
 # boxrad: boxed-piston radiation by FDTD
 
+boxrad models the exterior radiation of one rigid body with N rigid piston
+radiators and optional rigid bounding planes, by FDTD with cut cells.
+
 boxrad is a config-driven 3-D acoustic FDTD solver: a staggered (Yee) grid,
-second order in space and time, with float32 fields and a CPML absorber. It
-models a rigid piston flush in one face of a rigid rectangular box, or in an
-infinite rigid baffle. The piston moves with uniform normal velocity, and
-$v_n = 0$ everywhere else. One impulse run covers the whole band and writes an
-HDF5 file. The `Result` API reads that file and returns:
+second order in space and time, with float32 fields and a CPML absorber.
+The rigid body is a rectangular box, an infinite rigid baffle, or parametric
+or STEP-imported geometry. Each piston radiator moves with uniform normal
+velocity, and $v_n = 0$ everywhere else on the body. One impulse run covers
+the whole band and writes an HDF5 file. The `Result` API reads that file and
+returns:
 
 - the radiation impedance $z_\mathrm{rad}(f)$, plus acoustic and mechanical $Z$;
 - the complex far-field directivity (phase referenced to the radiator
@@ -23,7 +27,13 @@ From `sim/`, with Python ≥ 3.11:
 ```bash
 python -m pip install -e proj/boxed_piston            # numpy, scipy, numba, h5py, matplotlib
 python -m pip install -e "proj/boxed_piston[bem]"     # + bempp-cl, only for validation C9
+python -m pip install -e "proj/boxed_piston[geom]"   # parametric geometry (v0.3)
+python -m pip install -e "proj/boxed_piston[cad]"    # + STEP import (OpenCascade)
 ```
+
+Editable installs are local only (this package is not published on PyPI). Dependency
+licenses and the engineering dependency policy are documented in
+[`docs/licenses.md`](docs/licenses.md).
 
 This installs three console commands: `boxrad-run`, `boxrad-info`, and
 `boxrad-plot`.
@@ -78,7 +88,7 @@ For a fuller script (plots of $z$, SPL, and polar patterns), see
 
 | Path | Contents |
 |---|---|
-| `boxrad/` | Installable package (solver, recorder, post-processing, `Result`, CLIs) |
+| `boxrad/` | Installable package (solver, `Recorder` / `GeomRecorder`, post-processing, `Result`, CLIs) |
 | `configs/` | `default.json` (quickstart example), validation configs (`c05_*` … `c09_*`), and demos (`configs/demo/`) |
 | `validation/` | Check scripts C1–C11 (not part of the wheel); results in `validation/results/` |
 | `tests/` | pytest unit tests (`-m "not slow"` for the fast set) |
@@ -86,6 +96,12 @@ For a fuller script (plots of $z$, SPL, and polar patterns), see
 | `outputs/` | Default HDF5 destination (created on first run) |
 
 ## Changelog
+
+### 0.3.0
+
+- **STEP result rebuild:** `Result.config` rewrites a relative STEP file path
+  to the absolute path recorded in provenance, so geometry rebuilds from a
+  saved `.h5` no longer depend on the current working directory.
 
 ### 0.2.0
 

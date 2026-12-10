@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import math
 import os
 import shutil
 import signal
@@ -53,7 +54,7 @@ except ImportError:  # pragma: no cover
 _PKG_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_OUTPUT_DIR = _PKG_ROOT / "outputs"
 
-# C1-perf envelope (brief §4): ~375 M cell-updates/s, no surface recording.
+# C1-perf envelope (brief_v0.2.md §4): ~375 M cell-updates/s, no surface recording.
 _C1_CELL_UPDATES_PER_S = 375.0e6
 
 STABILITY_CHECK_INTERVAL = 100
@@ -64,7 +65,7 @@ def _load_config(cfg: Config | str | Path) -> Config:
     if isinstance(cfg, Config):
         return cfg
     path = Path(cfg)
-    return Config.from_json(path.read_text(encoding="utf-8"))
+    return Config.from_file(path)
 
 
 def _resolve_out_path(cfg: Config, cfg_source: Config | str | Path, out_path: Path | None) -> Path:
@@ -98,15 +99,17 @@ def _box_origin(cfg: Config, derived: Derived) -> tuple[float, float, float]:
 
 
 def _cells_across_radiator(cfg: Config, derived: Derived) -> float:
-    rad = cfg.radiator
-    if rad.shape == "circle":
-        d = rad.dims[0]
-    else:
-        d = min(rad.dims[0], rad.dims[1])
-    return d / derived.h
+    from boxrad.post.finalize import cells_across_radiator
+
+    return cells_across_radiator(cfg, derived)
 
 
-def estimate_output_bytes(cfg: Config, derived: Derived) -> int:
+def estimate_output_bytes(
+    cfg: Config,
+    derived: Derived,
+    *,
+    n_wet: int = 0,
+) -> int:
     """Rough uncompressed payload (datasets only; excludes HDF5 overhead)."""
     m = resolve_decimation_factor(cfg, derived)
     n_full = derived.n_steps
@@ -144,6 +147,8 @@ def estimate_output_bytes(cfg: Config, derived: Derived) -> int:
     nbytes = n_full * 3 * 8  # v_int, v_half, p_avg (float64)
     nbytes += n_dec * (nh * 4 + nh * 4 + nb * 4)  # huygens + box p (float32)
     nbytes += n_dec * 4 * 8  # decimated time stamps (float64)
+    if cfg.geometry not in ("box", "baffle") and cfg.output.surface_p and n_wet > 0:
+        nbytes += n_dec * n_wet * 4  # surface/p_t float32 (T_dec, n_wet)
     return int(nbytes)
 
 
@@ -201,6 +206,8 @@ def _dry_run_summary(cfg: Config, derived: Derived) -> dict[str, Any]:
         "f_min_hz": cfg.band.f_min,
         "f_max_hz": derived.f_max,
         "ppw_realized": derived.ppw_realized,
+        "cfl_safety_resolved": derived.cfl_safety_resolved,
+        "cfl_safety_source": derived.cfl_safety_source,
         "cells_across_radiator": _cells_across_radiator(cfg, derived),
         "memory_bytes": mem,
         "decimation_m": m,
@@ -251,6 +258,31 @@ def _stability_failed(p: np.ndarray, p_max: float) -> bool:
         return True
     p_abs = float(np.max(np.abs(p)))
     return p_abs > p_max
+
+
+def _progress_tick_prefixed(
+    prefix: str,
+    n: int,
+    n_steps: int,
+    dt: float,
+    t_start: float,
+    *,
+    last_pct: int,
+) -> int:
+    if n_steps <= 0:
+        return last_pct
+    pct = int(100 * (n + 1) / n_steps)
+    if pct < last_pct + 2 and n + 1 < n_steps:
+        return last_pct
+    elapsed = time.perf_counter() - t_start
+    sim_t = (n + 1) * dt
+    rate = (n + 1) / elapsed if elapsed > 0 else 0.0
+    eta = (n_steps - n - 1) / rate if rate > 0 else float("inf")
+    print(
+        f"{prefix}step {n + 1}/{n_steps}  t={sim_t:.4e} s  "
+        f"elapsed={elapsed:.1f} s  ETA={eta:.1f} s  {rate:.1f} steps/s"
+    )
+    return pct
 
 
 def _progress_tick(
@@ -326,6 +358,159 @@ def run(
     """
     cfg_source = cfg
     config = _load_config(cfg)
+
+    if config.geometry in ("parametric", "step"):
+        from boxrad.config import test_source_active
+        from boxrad.geomrun import (
+            multirad_output_path,
+            prepare_geom_run,
+            resolve_drive_indices,
+            step_geom,
+        )
+
+        dest = _resolve_out_path(config, cfg_source, Path(out_path) if out_path else None)
+
+        if dry_run:
+            from boxrad.geomrun import dry_run_geom
+            from boxrad.report import format_geom_report, geom_report
+
+            cfg_path = Path(cfg_source) if isinstance(cfg_source, (str, Path)) else None
+            config_dir = cfg_path.parent if cfg_path is not None else None
+            summary = dry_run_geom(config, out_path=dest)
+            report = geom_report(
+                config,
+                out_path=dest,
+                cfg_path=cfg_path,
+                ram_limit_bytes=ram_limit_bytes,
+                config_dir=config_dir,
+            )
+            summary["report"] = report
+            print(format_geom_report(report), end="")
+            return summary
+
+        from boxrad.geom.geometry import build_geometry
+        from boxrad.geomderive import derive_geom, validate_geom
+        from boxrad.geomop import GeomOpCache
+        from boxrad.geomrec import GeomRecorder
+
+        cfg_path = Path(cfg_source) if isinstance(cfg_source, (str, Path)) else None
+        config_dir = cfg_path.parent if cfg_path is not None else None
+        geometry = build_geometry(config, config_dir=config_dir)
+        if geometry is None:
+            raise ValueError("parametric run requires buildable geometry")
+        derived, _gg = derive_geom(config, geometry)
+
+        errors, warnings = validate_geom(config, derived, geometry)
+        _print_warnings(warnings)
+        if errors:
+            raise ValueError("; ".join(errors))
+        _check_memory(derived, ram_limit_bytes)
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        drive = resolve_drive_indices(config)
+        names = [r.name for r in geometry.radiators]
+        n_rad = len(names)
+        k_total = len(drive)
+        cache: GeomOpCache | None = None
+        tail_db: float | None = None
+
+        src_only = test_source_active(config) and not names
+        for k, j in enumerate(drive):
+            run = prepare_geom_run(config, driven=j, cache=cache)
+            if cache is None:
+                cache = run.info["op_cache"]
+            if src_only:
+                run_dest = dest
+            else:
+                run_dest = multirad_output_path(dest, j, names[j])
+            rec: GeomRecorder | None = None
+            aborted_step: int | None = None
+            t_wall_start = time.perf_counter()
+            last_pct = -2
+            rad_label = names[j] if j < len(names) else "test_source"
+            prefix = f"run {k + 1}/{k_total} ({rad_label}) "
+            try:
+                rec = GeomRecorder(
+                    config,
+                    run.derived,
+                    run.gg,
+                    run.geometry,
+                    run.info,
+                    run_dest,
+                    driven=j,
+                )
+                n_steps = run.derived.n_steps
+                for n in range(n_steps):
+                    step_geom(run, n)
+                    rec.sample(run.fields, n)
+                    if progress:
+                        last_pct = _progress_tick_prefixed(
+                            prefix,
+                            n,
+                            n_steps,
+                            run.derived.dt,
+                            t_wall_start,
+                            last_pct=last_pct,
+                        )
+                    if (n + 1) % stability_interval == 0 or n + 1 == n_steps:
+                        if _stability_failed(run.fields.p, stability_p_max):
+                            aborted_step = n
+                            raise RuntimeError(
+                                f"stability guard failed at step {n} "
+                                f"(non-finite p or |p| > {stability_p_max:.3g})"
+                            )
+            except RuntimeError:
+                if rec is not None and rec._file is not None and aborted_step is not None:
+                    meta = rec._file["meta"]
+                    meta.attrs["aborted"] = True
+                    meta.attrs["aborted_at_step"] = aborted_step
+                raise
+            finally:
+                if rec is not None:
+                    wall_s = time.perf_counter() - t_wall_start
+                    if rec._file is not None:
+                        meta = rec._file["meta"]
+                        meta.attrs["wall_time_s"] = wall_s
+                        meta.attrs["numba_num_threads"] = _numba_thread_count()
+                        meta.attrs["git_commit"] = _git_commit_hash()
+                    rec.close()
+                    tail_db = rec._tail_db
+            if (
+                not src_only
+                and tail_db is not None
+                and not math.isnan(tail_db)
+                and tail_db > -60.0
+            ):
+                print(
+                    f"warning: {rad_label} p_avg tail {tail_db:.1f} dB re peak (> −60 dB); "
+                    "increase numerics.n_transits",
+                    file=sys.stderr,
+                )
+
+        import json
+
+        if not src_only:
+            try:
+                import h5py
+            except ImportError as exc:
+                raise ImportError("h5py required to write run_files_json") from exc
+
+            run_files: list[str | None] = [None] * n_rad
+            for j in drive:
+                run_files[j] = multirad_output_path(dest, j, names[j]).name
+            with h5py.File(dest, "a") as f_out:
+                f_out["meta"].attrs["run_files_json"] = json.dumps(run_files)
+
+        if plot:
+            print(
+                "plot not available for parametric geometry yet",
+                file=sys.stderr,
+            )
+        return dest
+
+    from boxrad.geomconfig import check_geometry_v03_guards
+
+    check_geometry_v03_guards(config)
     if config.geometry == "box" and config.box is None:
         raise ValueError("run requires cfg.box when geometry=box")
 
@@ -494,6 +679,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Dry run only: print summary without opening the geometry window",
     )
+    parser.add_argument(
+        "--json",
+        type=Path,
+        default=None,
+        help="Parametric dry run: write geom_report dict to this JSON path",
+    )
     args = parser.parse_args(argv)
 
     result: Path | dict[str, Any] | None = None
@@ -519,7 +710,29 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     if isinstance(result, dict):
-        pass
+        if args.dry_run and args.json is not None:
+            import json
+
+            from validation._common import to_json_safe
+
+            args.json.parent.mkdir(parents=True, exist_ok=True)
+            json_payload = result.get("report", result)
+            args.json.write_text(
+                json.dumps(to_json_safe(json_payload), indent=2),
+                encoding="utf-8",
+            )
+            print(f"wrote {args.json}")
+        if args.dry_run and isinstance(cfg_source := args.config, Path):
+            try:
+                loaded = _load_config(args.config)
+            except Exception:
+                loaded = None
+            if loaded is not None and loaded.geometry in ("parametric", "step"):
+                from boxrad.report import geom_report_exit_code
+
+                code = geom_report_exit_code(result.get("report", result))
+                if code != 0:
+                    return code
     elif result is not None:
         out_p = Path(result)
         if out_p.is_file():

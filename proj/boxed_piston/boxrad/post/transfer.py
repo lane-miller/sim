@@ -43,6 +43,31 @@ def probe_fdtd_pressure_spectrum(
     return complex(spectrum(col * win, t, float(f_hz)))
 
 
+def wall_patches_transfer_at_frequencies(
+    p_ts: np.ndarray,
+    times_p: np.ndarray,
+    f_arr: np.ndarray,
+    *,
+    source: str | Path | Any,
+    derived: object,
+) -> np.ndarray:
+    """Wall-patch transfer ``(n_f, n_wet)``; DFT matches :func:`probe_fdtd_pressure_spectrum`."""
+    f_arr = np.atleast_1d(np.asarray(f_arr, dtype=_F64))
+    p_ts = np.asarray(p_ts, dtype=_F64)
+    times_p = np.asarray(times_p, dtype=_F64).ravel()
+    ncol = int(p_ts.shape[1]) if p_ts.ndim > 1 and p_ts.shape[0] else 0
+    if p_ts.size == 0 or times_p.size == 0:
+        return np.zeros((f_arr.size, ncol), dtype=_C128)
+    win = causal_end_taper(int(p_ts.shape[0]))
+    p_win = p_ts * win[:, np.newaxis]
+    p_f = np.asarray(spectrum_rows(p_win, times_p, f_arr), dtype=_C128)
+    out = np.empty_like(p_f)
+    for i, f_hz in enumerate(f_arr):
+        v_ref = load_radiator_velocity_spectrum(source, derived, float(f_hz))
+        out[i] = p_f[i] / v_ref
+    return out
+
+
 def kh_huygens_pressure_at_points(
     points: np.ndarray,
     patches: SurfacePatches,
@@ -89,12 +114,21 @@ def h_transfer_err(h_ref: complex, h: complex) -> tuple[float, float]:
     return db, ph
 
 
-def load_radiator_velocity_spectrum(path: Path, derived: object, f_hz: float) -> complex:
+def load_radiator_velocity_spectrum(source: str | Path | Any, derived: object, f_hz: float) -> complex:
     """Radiator velocity spectrum ``V(f)`` at pressure sample times."""
     import h5py
 
-    with h5py.File(path, "r") as f:
-        t_rad = np.asarray(f["radiator/times_p"][()], dtype=_F64)
+    owned = False
+    if isinstance(source, h5py.File):
+        f = source
+    else:
+        f = h5py.File(Path(source), "r")
+        owned = True
+    try:
+        if "radiator" in f:
+            t_rad = np.asarray(f["radiator/times_p"][()], dtype=_F64)
+        else:
+            t_rad = np.asarray(f["huygens/times_p"][()], dtype=_F64)
         v_rad = np.array(
             [
                 velocity_pulse(float(t), derived.pulse_sigma, derived.pulse_t0)  # type: ignore[attr-defined]
@@ -102,6 +136,9 @@ def load_radiator_velocity_spectrum(path: Path, derived: object, f_hz: float) ->
             ],
             dtype=_F64,
         )
+    finally:
+        if owned:
+            f.close()
     return complex(spectrum(v_rad, t_rad, f_hz))
 
 
@@ -122,7 +159,10 @@ def load_huygens_spectra(
         t_v = np.asarray(f["huygens/times_vn"][()], dtype=_F64)
         p_ts = np.asarray(f["huygens/p_face"][()], dtype=_F64)
         vn_ts = np.asarray(f["huygens/vn"][()], dtype=_F64)
-        t_rad = np.asarray(f["radiator/times_p"][()], dtype=_F64)
+        if "radiator" in f:
+            t_rad = np.asarray(f["radiator/times_p"][()], dtype=_F64)
+        else:
+            t_rad = np.asarray(f["huygens/times_p"][()], dtype=_F64)
         v_rad = np.array(
             [
                 velocity_pulse(float(t), derived.pulse_sigma, derived.pulse_t0)  # type: ignore[attr-defined]

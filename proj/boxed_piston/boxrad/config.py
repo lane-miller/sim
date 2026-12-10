@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
+import warnings
 from dataclasses import asdict, dataclass, field, fields
-from typing import Any, Literal
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+_PARAMETRIC_GEOMETRY_JSON_KEYS = ("parts", "radiators", "environment")
+
+if TYPE_CHECKING:
+    from boxrad.geomconfig import GeometrySpec
 
 F_MAX_CAP_HZ = 20_000.0
 # C3-cpml: cpml_cells=16, R=1e-6, m=3, κ_max=1, α_factor=1 (α=π·f_min in derive); gap≥5 cells LF Z.
@@ -13,9 +21,11 @@ DEFAULT_CPML_CELLS = 16
 DEFAULT_GAP_CELLS = 10  # default margin over C3 gap pass at 5 cells (until box checks C9)
 DEFAULT_RAM_LIMIT_BYTES = 5 * 1024**3
 SQRT3 = math.sqrt(3.0)
+CFL_DEFAULT = 0.99
+CFL_CUTCELL = 0.7
 
 RadiatorShape = Literal["circle", "rect", "racetrack"]
-GeometryMode = Literal["box", "baffle"]
+GeometryMode = Literal["box", "baffle", "parametric", "step"]
 
 
 @dataclass
@@ -59,6 +69,13 @@ class Band:
     f_max: float | None = None
 
 
+@dataclass(frozen=True)
+class TestSource:
+    """Validation-only monopole source position (world frame, meters)."""
+
+    position: tuple[float, float, float]
+
+
 @dataclass
 class Numerics:
     """Discretization, absorber, pulse, and run-length controls (see :func:`derive`)."""
@@ -67,7 +84,7 @@ class Numerics:
     h_override: float | None = None  # fixed *h* (validation sweeps); skips ppw/radiator cap
     decimation_override: int | None = None  # Huygens/box decimation M (validation sweeps)
     cells_across_radiator: int = 10
-    cfl_safety: float = 0.99
+    cfl_safety: float | None = None
     gap_cells: int | None = None
     cpml_cells: int = DEFAULT_CPML_CELLS
     cpml_alpha_factor: float = 1.0
@@ -80,6 +97,55 @@ class Numerics:
     alias_rejection_db: float = 100.0
     n_transits: float = 3.0
     min_edge_cells: int = 3
+    drive_radiators: list[str] | None = None  # parametric: subset to drive; default all
+    test_source: TestSource | None = None  # validation-only; parametric free-field gate
+    test_motion: str = "axial"  # hidden: "uniform_normal" for validation (parametric/STEP only)
+
+
+def _parse_test_motion(raw: Any) -> str:
+    motion = "axial" if raw is None else str(raw)
+    if motion not in ("axial", "uniform_normal"):
+        raise ValueError("numerics.test_motion must be 'axial' or 'uniform_normal'")
+    return motion
+
+
+def _parse_test_source(raw: Any) -> TestSource | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("numerics.test_source must be a dict or null")
+    pos = raw.get("position")
+    if pos is None:
+        raise ValueError("numerics.test_source requires position [x, y, z]")
+    if not isinstance(pos, (list, tuple)) or len(pos) != 3:
+        raise ValueError("numerics.test_source.position must be a length-3 list")
+    xyz = tuple(float(x) for x in pos)
+    if not all(math.isfinite(x) for x in xyz):
+        raise ValueError("numerics.test_source.position must be finite")
+    return TestSource(position=xyz)
+
+
+def _numerics_from_dict(raw: dict[str, Any]) -> Numerics:
+    known = {f.name for f in fields(Numerics)}
+    unknown = set(raw) - known
+    if unknown:
+        warnings.warn(
+            f"numerics: ignoring unknown key(s) {sorted(unknown)}; see docs/design.md section 12",
+            UserWarning,
+            stacklevel=2,
+        )
+    blob = {
+        k: v
+        for k, v in raw.items()
+        if k in known and k not in ("test_source", "test_motion")
+    }
+    test = _parse_test_source(raw.get("test_source")) if "test_source" in raw else None
+    tm = _parse_test_motion(raw.get("test_motion")) if "test_motion" in raw else "axial"
+    return Numerics(**blob, test_source=test, test_motion=tm)
+
+
+def test_source_active(cfg: "Config") -> bool:
+    return cfg.numerics.test_source is not None
 
 
 @dataclass
@@ -89,6 +155,7 @@ class Output:
     path: str = ""
     probes: list[list[float]] | None = None  # each [x, y, z] in meters
     probes_baffle_z_cells: list[int] | None = None  # baffle: z = (k + ½) h on radiator axis
+    surface_p: bool = True  # record wetted-wall surface pressure (parametric) / box faces (legacy)
 
 
 @dataclass
@@ -108,21 +175,89 @@ class Config:
     band: Band = field(default_factory=Band)
     numerics: Numerics = field(default_factory=Numerics)
     output: Output = field(default_factory=Output)
+    geometry_spec: GeometrySpec | None = field(default=None, repr=False, compare=False)
+    geometry_sections: dict[str, Any] | None = field(
+        default=None, repr=False, compare=False
+    )
+    source_dir: Path | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self.geometry_spec is None:
+            from boxrad.geomconfig import parse_geometry
+
+            spec = parse_geometry(_config_dict_for_geometry(self))
+            object.__setattr__(self, "geometry_spec", spec)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d.pop("geometry_spec", None)
+        d.pop("source_dir", None)
+        ts = d.get("numerics", {}).get("test_source")
+        if ts is not None:
+            d["numerics"]["test_source"] = {"position": list(ts["position"])}
+        num_out = d.get("numerics")
+        if num_out is not None and num_out.get("cfl_safety") is None:
+            num_out.pop("cfl_safety", None)
+        extra = d.pop("geometry_sections", None)
+        if extra:
+            merged: dict[str, Any] = {}
+            for key, val in d.items():
+                merged[key] = val
+                if key == "output":
+                    for gk, gv in extra.items():
+                        merged[gk] = gv
+            if "output" not in d:
+                merged.update(extra)
+            d = merged
+        return d
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> Config:
+    def from_dict(
+        cls, data: dict[str, Any], *, source_dir: Path | str | None = None
+    ) -> Config:
+        from boxrad.geomconfig import GeometrySpec, parse_geometry
+
         box = None if data.get("box") is None else Box(**data["box"])
+        geometry = data.get("geometry", "box")
+        geometry_spec = parse_geometry(data)
+        num_raw = data.get("numerics", {})
+        test_src = (
+            _parse_test_source(num_raw.get("test_source"))
+            if "test_source" in num_raw
+            else None
+        )
+        if test_src is not None and geometry != "parametric":
+            raise ValueError("numerics.test_source is allowed only with geometry='parametric'")
+        numerics = _numerics_from_dict(num_raw)
+        if numerics.test_motion != "axial" and geometry not in ("parametric", "step"):
+            raise ValueError(
+                "numerics.test_motion is allowed only with geometry='parametric' or 'step'"
+            )
+        radiator_raw = data.get("radiator")
+        if radiator_raw is None:
+            if geometry not in ("parametric", "step"):
+                raise ValueError(f"{geometry} geometry requires radiator section")
+            radiator = _radiator_from_geometry_spec(geometry_spec)
+        else:
+            radiator = Radiator(**radiator_raw)
+        geometry_sections: dict[str, Any] | None = None
+        if geometry not in ("box", "baffle"):
+            sections: dict[str, Any] = {}
+            for key in _PARAMETRIC_GEOMETRY_JSON_KEYS:
+                if key in data:
+                    sections[key] = copy.deepcopy(data[key])
+            geometry_sections = sections or None
         return cls(
-            geometry=data.get("geometry", "box"),
+            geometry=geometry,
             air=Air(**data.get("air", {})),
             box=box,
-            radiator=Radiator(**data["radiator"]),
+            radiator=radiator,
             band=Band(**data.get("band", {})),
-            numerics=Numerics(**data.get("numerics", {})),
+            numerics=numerics,
             output=Output(**data.get("output", {})),
+            geometry_spec=geometry_spec,
+            geometry_sections=geometry_sections,
+            source_dir=Path(source_dir).resolve() if source_dir is not None else None,
         )
 
     def to_json(self, **kwargs: Any) -> str:
@@ -131,6 +266,14 @@ class Config:
     @classmethod
     def from_json(cls, text: str) -> Config:
         return cls.from_dict(json.loads(text))
+
+    @classmethod
+    def from_file(cls, path: Path | str) -> Config:
+        p = Path(path)
+        return cls.from_dict(
+            json.loads(p.read_text(encoding="utf-8")),
+            source_dir=p.parent.resolve(),
+        )
 
 
 @dataclass
@@ -168,6 +311,11 @@ class Derived:
     cell_budget_exceeded: bool = False
     decimation_m: int = 1
     alias_level_db: float = float("nan")
+    test_source_cell_center: tuple[float, float, float] | None = None
+    test_source_cell_index: tuple[int, int, int] | None = None
+    cfl_safety_resolved: float = CFL_DEFAULT
+    cfl_safety_source: str = "default"
+    radiator_D_min: float = float("nan")
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Derived:
@@ -176,9 +324,48 @@ class Derived:
         blob = {k: v for k, v in data.items() if k in known}
         if "cpml_sides" in blob:
             blob["cpml_sides"] = tuple(blob["cpml_sides"])
+        if "test_source_cell_center" in blob and blob["test_source_cell_center"] is not None:
+            blob["test_source_cell_center"] = tuple(blob["test_source_cell_center"])
+        if "test_source_cell_index" in blob and blob["test_source_cell_index"] is not None:
+            blob["test_source_cell_index"] = tuple(blob["test_source_cell_index"])
         blob.setdefault("decimation_m", 1)
         blob.setdefault("alias_level_db", float("nan"))
+        blob.setdefault("test_source_cell_center", None)
+        blob.setdefault("test_source_cell_index", None)
+        blob.setdefault("cfl_safety_resolved", CFL_DEFAULT)
+        blob.setdefault("cfl_safety_source", "default")
+        blob.setdefault("radiator_D_min", float("nan"))
         return cls(**blob)
+
+
+def cfl_for_legacy_derive(num: Numerics) -> float:
+    """Box/baffle CFL for arithmetic (``None`` → :data:`CFL_DEFAULT`)."""
+    if num.cfl_safety is not None:
+        return float(num.cfl_safety)
+    return CFL_DEFAULT
+
+
+def resolve_legacy_cfl(num: Numerics) -> tuple[float, str]:
+    """Resolved CFL and source tag for box/baffle :func:`derive`."""
+    if num.cfl_safety is not None:
+        return float(num.cfl_safety), "user"
+    return CFL_DEFAULT, "default"
+
+
+def provisional_geom_cfl(num: Numerics) -> float:
+    """First-pass CFL for :func:`~boxrad.geomderive.derive_geom` before cut-cell auto."""
+    if num.cfl_safety is not None:
+        return float(num.cfl_safety)
+    return CFL_DEFAULT
+
+
+def resolve_parametric_cfl(num: Numerics, n_cut_cells: int) -> tuple[float, str]:
+    """Resolved CFL and source for parametric grids (after fractions)."""
+    if num.cfl_safety is not None:
+        return float(num.cfl_safety), "user"
+    if n_cut_cells > 0:
+        return CFL_CUTCELL, "auto_cutcell"
+    return CFL_DEFAULT, "default"
 
 
 CPML_SIDES_ALL = (True, True, True, True, True, True)
@@ -186,7 +373,7 @@ CPML_SIDES_BAFFLE = (True, True, True, True, False, True)
 
 
 def _radiator_D(radiator: Radiator) -> float:
-    """Smallest characteristic dimension (m), per brief §2."""
+    """Smallest characteristic dimension (m), per brief_v0.2.md §2."""
     if not radiator.dims:
         raise ValueError("radiator.dims must be non-empty")
     if radiator.shape == "circle":
@@ -387,7 +574,7 @@ class _FMaxForPulse:
 
 
 def pulse_params(cfg: Config, derived: Derived) -> tuple[float, float]:
-    """Gaussian velocity-pulse width ``σ`` and start delay ``t0 = 6σ`` (brief §2)."""
+    """Gaussian velocity-pulse width ``σ`` and start delay ``t0 = 6σ`` (brief_v0.2.md §2)."""
     num = cfg.numerics
     f_max = float(derived.f_max)
     att = math.pow(10.0, -num.pulse_db / 20.0)
@@ -421,10 +608,36 @@ def resolve_decimation(
     return m, level_db
 
 
+def _radiator_from_geometry_spec(spec: "GeometrySpec") -> Radiator:
+    """Legacy radiator fields for derive/validate when only ``geometry_spec`` radiators exist."""
+    if not spec.radiators:
+        return Radiator("circle", [0.05])
+    rd = spec.radiators[0]
+    if rd.shape is None:
+        return Radiator("circle", [0.05])
+    sh = rd.shape
+    if sh.kind == "circle":
+        return Radiator("circle", [sh.params["d"]])
+    if sh.kind == "rect":
+        return Radiator("rect", [sh.params["w"], sh.params["h"]])
+    if sh.kind == "racetrack":
+        return Radiator("racetrack", [sh.params["w"], sh.params["h"]])
+    if sh.kind == "ellipse":
+        return Radiator("circle", [2.0 * max(sh.params["a"], sh.params["b"])])
+    return Radiator("circle", [0.05])
+
+
+def _config_dict_for_geometry(cfg: Config) -> dict[str, Any]:
+    """Minimal config dict for :func:`boxrad.geomconfig.parse_geometry`."""
+    d = cfg.to_dict()
+    d["geometry"] = cfg.geometry
+    return d
+
+
 def derive(cfg: Config) -> Derived:
     """Compute derived FDTD parameters from *cfg* (SI units throughout).
 
-    Rules (see brief §2–§3):
+    Rules (see brief_v0.2.md §2–§3):
 
     * **f_max** — ``band.f_max`` if set, else ``min(20 kHz, f at ka=10)`` with
       ``f_ka10 = 10·c/(π·D)`` and ``D`` the smallest radiator dimension.
@@ -453,6 +666,9 @@ def derive(cfg: Config) -> Derived:
       :func:`~boxrad.source.pulse_spectrum`); search capped at the historical
       ``2.5·f_max`` rule. ``decimation_override`` replaces ``m`` (validation).
     """
+    from boxrad.geomconfig import check_geometry_v03_guards
+
+    check_geometry_v03_guards(cfg)
     c = cfg.air.c
     num = cfg.numerics
     gap_cells = DEFAULT_GAP_CELLS if num.gap_cells is None else num.gap_cells
@@ -477,7 +693,8 @@ def derive(cfg: Config) -> Derived:
     nbx, nby, nbz, nx, ny, nz, rw, rh, rd = count_fn(h)
     total_cells = nx * ny * nz
     cell_budget_exceeded = total_cells > num.cell_budget
-    dt = num.cfl_safety * h / (c * SQRT3)
+    cfl, cfl_source = resolve_legacy_cfl(num)
+    dt = cfl * h / (c * SQRT3)
 
     radiator_ic = round(cfg.radiator.x_c / h)
     radiator_jc = round(cfg.radiator.y_c / h)
@@ -539,6 +756,9 @@ def derive(cfg: Config) -> Derived:
         cell_budget_exceeded=cell_budget_exceeded,
         decimation_m=decimation_m,
         alias_level_db=alias_level_db,
+        cfl_safety_resolved=cfl,
+        cfl_safety_source=cfl_source,
+        radiator_D_min=D,
     )
 
 
@@ -625,7 +845,7 @@ def validate(
                 f"{clip / derived.h:.2f} cells (S_grid slightly below S)"
             )
 
-    _ppw_dispersion_ref = 20.0  # brief §2 default; warning is vs realized spacing, not config ppw
+    _ppw_dispersion_ref = 20.0  # brief_v0.2.md §2 default; warning is vs realized spacing, not config ppw
     if derived.ppw_realized < _ppw_dispersion_ref - 1e-9:
         warnings.append(
             f"realized {derived.ppw_realized:.1f} points per wavelength < "
