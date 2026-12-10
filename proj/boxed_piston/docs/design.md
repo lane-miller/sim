@@ -423,11 +423,11 @@ C1–C11 (v0.2) stay green unchanged. Numbers and plots: `docs/validation.md`.
 | **C19(B)** mirror-and-sum | S2-free woofer on floor | Free field + mirror, superposed | Round-off level | Pass |
 | **C20** multi-radiator | S2-free woofer + tweeter | (i) single-radiator file; (ii) $Z_{01}$ vs $Z_{10}$; (iii) KH power vs $\tfrac12\mathrm{Re}(U^{\mathsf H}ZU)$ | (i) bit-identical or ≤ 1e-12; (ii), (iii) report | Pass |
 | **C21** S5 platform | S2 speaker on offset slab, woofer driven | BEM | e_z ≤ 2%, C9 field, 300 Hz–2 kHz | Pass |
-| **C21** S6 down-firing | 30 mm gap, disjoint parts | BEM | e_z ≤ 2%, C9 field | Accepted; exception: gap-resonance offset ≈ 0.9% (e_z 3.6% at 2 kHz) |
+| **C21** S6 down-firing | 30 mm gap, disjoint parts | BEM | e_z ≤ 2%, C9 field | Accepted; exception: gap-resonance offset ≈ 0.9% (e_z 3.6% at 2 kHz; levels ≤ 0.20 dB) |
 
 **Accepted exceptions (Lane):**
 - C14: on-axis 0.115 dB at 2 kHz (limit 0.1), converging in h, on the flank of the |z| peak near 2.4 kHz.
-- C21 S6: FDTD converged in h (peak 1141.7 Hz at h = 5, 2.5 and 1.67 mm); scaling the FDTD frequency axis by 0.9906 brings worst e_z to 1.47%. Likely cause: BEM gap elements of g/3, not refinable within 3.3 GB; unverified. Directivity passes.
+- C21 S6: FDTD converged in h (peak 1141.7 Hz at h = 5, 2.5 and 1.67 mm); scaling the FDTD frequency axis by 0.9906 brings worst e_z to 1.47%. Likely cause: BEM gap elements of g/3, not refinable within 3.3 GB; unverified. Directivity passes. Levels ≤ 0.20 dB are part of the same offset.
 
 **Power consistency** (Huygens flux vs $\tfrac12\rho c\,S\,\mathrm{Re}\,z$) is a standing check: ≤ 0.71% at 3 kHz on S1/S4/S6, growing as (kh)².
 
