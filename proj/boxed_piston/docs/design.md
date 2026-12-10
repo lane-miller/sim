@@ -226,7 +226,7 @@ using the run's actual λ. Full and solid cells are untouched. The stepper uses 
 - **Bound states above the band** at cfl 0.7: some cut-cell modes have $X=\lambda^2\mu>4\,\text{cfl}^2$, i.e. lie above the open-grid band top $f_{\text{top}}=\arcsin(\text{cfl})/(\pi\Delta t)$, and cannot reach the CPML. They are lossless, bounded (energy is positive-definite), seeded by round-off at ≈ −155 dB re peak, ≈ 15× f_max, and alias outside the output band after decimation. No effect on results.
 
 ### 3.5 Boundary modes
-`numerics.boundary` = `cutcell` (default) | `faces` | `staircase` (v1 definitions: `faces` uses exact α with β = 1 where β > 0; `staircase` uses α, β ∈ {0, 1}). Staircase does not exist on the parametric path [A12]; see §12 for the remaining status checks.
+`numerics.boundary` is not implemented: `Numerics` has no `boundary` field, `Config.from_dict` silently drops the key, and no `faces` or `staircase` code path exists anywhere in `boxrad`. The grid always uses the cut-cell (α/β) discretization described in §3.2. See §12 for confirmed status.
 
 ---
 
@@ -327,7 +327,7 @@ Stored as `results/zrad_row` (F, N), flagged `mutual_status="recorded_unvalidate
 - **`radiators`:** parametric `{name, <shape>: {...}, position, normal, x_axis, motion}`; STEP `{name, part, axis?, motion}`. Config order; radiator 0 is the legacy radiator. The legacy `radiator` section is optional for parametric and STEP.
 - **Box configs:** the legacy `radiator` section is radiator 0; an optional `radiators` list appends flat radiators on box faces. `geometry` stays `"box"` provided radiator 0 is on the front face.
 - **`environment.planes`:** `[{axis: "x"|"y"|"z", side: "-"|"+", offset}]`, at most one per axis; combine freely with parametric or STEP geometry.
-- **`numerics`:** `boundary`, `small_cell` (`floor`; `merge` raises `NotImplementedError` [L]), `max_thin_cells`, `cfl_safety`, `drive_radiators`; hidden `test_source`, `test_motion`.
+- **`numerics`:** `small_cell` (`floor`; `merge` raises `NotImplementedError` [L]), `cfl_safety`, `drive_radiators`; hidden `test_source`, `test_motion`. `boundary` and `max_thin_cells` are not config fields; see §12.
 - **`Config.to_json`** round-trips parametric and STEP geometry (raw `parts`/`radiators`/`environment` kept); box and baffle output is unchanged [A7].
 - **`Config.source_dir`** is set by `from_json`/`from_file` (§2.5).
 - `.gitignore` ignores `*.json` and re-includes `proj/boxed_piston/configs/**/*.json`.
@@ -342,6 +342,7 @@ Stored as `results/zrad_row` (F, N), flagged `mutual_status="recorded_unvalidate
 - `field_sum(points, f, U)`, U = volume velocities (F, N): $p=\sum_j (U_j/S_j)\,H_j$, summed in the world frame.
 - `inside(pts)`: solid winding test or behind a plane.
 - `surface_normals`, `surface_areas`, `surface_area_vectors`.
+- `planes`: environment rigid planes from `meta["environment_json"]` (empty list if absent).
 
 ### 6.3 File schema
 - `meta.attrs`: `schema_version = 2`, `boxrad_version = "0.3.0"` (source: `boxrad/__init__.py`, asserted equal to `pyproject.toml` by `tests/test_version.py`), `n_radiators`, `radiator_names_json`, `radiator_S_json`, `driven_index`, `driven_name`, `mutual_status`, `run_files_json`, `cfl_safety_resolved`, `cfl_safety_source`, `S_grid`.
@@ -416,7 +417,7 @@ C1–C11 (v0.2) stay green unchanged. Numbers and plots: `docs/validation.md`.
 | **C14** cylinder end-piston | d 0.10 × L 0.50, piston d 0.098 | BEM; L–S report-only | e_z ≤ 2%, C9 field; end correction $|\delta_F-\delta_B|/\delta_B\le2\%$ | Accepted; exception: on-axis 0.115 dB at 2 kHz |
 | **C15** BEM on CAD | c09_dome (STEP, axial) | BEM | e_z ≤ 2%, C9 field | Pass |
 | **C16** convergence | C13a at n = 6, 9, 12, 18; sub-cell shifts | Analytic | Observed order ≥ 1.5; shift spread ≤ 0.3% | Pass |
-| **C17** stability | (a) closed rigid domain (`cpml_sides` all False), 2×10⁵ steps; (b) floor off; (c) open S4/S6 | Energy (§4.5) | (a) bounded drift; (b) blows up (documents need); (c) `pass_growth`: least-squares rise of window rms over the last 50% ≤ +1 dB | Pass |
+| **C17** stability | (a) closed rigid domain (`cpml_sides` all False), 2×10⁵ steps; (b) floor off; (c) open S4/S6 | Energy (§4.5) | (a) max over the run of \|E(n) − E0\|/\|E0\| ≤ 1e-4; measured 1.5e-7; (b) blows up (documents need); (c) `pass_growth`: least-squares rise of window rms over the last 50% ≤ +1 dB | Pass |
 | **C18** oblique | S4 (C9 box, $R_z(37°)R_x(20°)$) | (i) s3p; (ii) BEM | (ii) $e_z(S4)\le e_z(s3p)+0.01$ at h = 5 and 2.5 mm; S4 on-axis ≤ 0.2 dB at 2.5 mm. (i) report only | Pass |
 | **C19(A)** planes, analytic | Test monopole above floor / floor + wall / corner | Source + images | Probes and far field ≤ 0.1 dB / 1° | Pass |
 | **C19(B′)** symmetry | `c19_sym_full` vs half (x−) and quarter (x−, y−) | Full model | ≤ 1e-5 (float32); DI after removing $10\log_{10}2^{n_p}$ | Pass |
@@ -489,13 +490,14 @@ Showcase fixtures leave `cfl_safety` unset (auto). Pinned at 0.99: `c13_sphere_p
 
 ---
 
-## 12. Open items (confirm from code in 14d)
-- Implementation status of the v1 thin-wall leak detector (`numerics.max_thin_cells`) and of `faces` mode on the parametric path.
-- Exact C17(a) drift threshold in the gate script (measured 1.5e-7 over 2×10⁵ steps).
-- `Result.environment` and `Result.geometry` accessors (listed in v2, not confirmed by an amendment).
+## 12. Confirmed status (14d, 2026-12-10)
+- The v1 thin-wall leak detector (`thin_wall_cells`) is implemented and runs on every geometry path (box, parametric, STEP), since all three build a `GeomOpCache` through the same `build_geom_op_cache` call. It is not reachable through config: `numerics.max_thin_cells` is not a field of `Numerics`, and `Config.from_dict` silently drops unknown `numerics` keys, so `max_thin` is always resolved to 0 regardless of JSON input (`boxrad/geomop.py`). The detector itself is tested directly, not through config (`tests/test_smallcell.py`).
+- `numerics.boundary` does not exist in any form: no `Numerics` field, no `faces` or `staircase` code path, and no test for either mode, on any geometry path (`boxrad/config.py`, `boxrad/smallcell.py`). All grids use cut-cell (α/β) discretization unconditionally.
+- C17(a)'s drift threshold is `max |E(n) − E0| / |E0| ≤ 1e-4` over the closed-domain soak, computed in the gate script; current measured value is 1.5e-7 (`showcase/step10a_c17_soak.py`).
+- `Result.environment` and `Result.geometry` do not exist. The closest accessors are `Result.planes` (public, returns the environment-plane list from file metadata) and `Result._built_geometry` (private) (`boxrad/result.py`).
 
 ## 13. [L] backlog
-STEP + parametric mixing; `difference`, parametric dome/cone, fillets; small-cell merge; solid skipping; reciprocity gate and acs-lpm N-port (`TabulatedNPort.from_z`); object pose in `BoxradField`; absorbing or non-perpendicular planes; on-the-fly DFT for Huygens data; S2 vs BEM; BEM above 2 kHz for large models (> 8 GB or FMM); finer BEM gap mesh for S6 and gap convergence at h/1.5; per-face CAD tessellation for BEM; cyl_boss and filleted-box C15 cases; epw and h_rad refinement studies; C18(ii) recheck with the exact S4 config.
+STEP + parametric mixing; `difference`, parametric dome/cone, fillets; small-cell merge; solid skipping; reciprocity gate and acs-lpm N-port (`TabulatedNPort.from_z`); object pose in `BoxradField`; absorbing or non-perpendicular planes; on-the-fly DFT for Huygens data; S2 vs BEM; BEM above 2 kHz for large models (> 8 GB or FMM); finer BEM gap mesh for S6 and gap convergence at h/1.5; per-face CAD tessellation for BEM; cyl_boss and filleted-box C15 cases; epw and h_rad refinement studies; C18(ii) recheck with the exact S4 config; wire `numerics.max_thin_cells` and `numerics.boundary` into config parsing, or drop them from the schema; public `Result.environment`/`Result.geometry` accessors, if still wanted.
 
 ## 14. References
 - Morse & Ingard, *Theoretical Acoustics*, §7.2 (cap on a sphere; point source near a sphere), §7.4 (image sources).
