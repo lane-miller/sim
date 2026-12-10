@@ -1,7 +1,7 @@
 # boxrad validation (C1–C11)
 
 The suite comprises eleven checks (C1–C11). Each gate had to pass before the
-next stage was built (see the [brief](brief.md) §5 for full definitions). C1
+next stage was built (see the [brief](brief_v0.2.md) §5 for full definitions). C1
 through C3 check the bare solver, C4 checks the Kirchhoff–Helmholtz (KH)
 post-processing alone, C5 through C8 check the box and radiator against
 analytic and self-convergence references, and C9 through C11 are independent

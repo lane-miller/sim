@@ -283,7 +283,7 @@ def step(
 ) -> None:
     """One FDTD leapfrog sub-step on the full grid (CPML slabs use plain derivatives).
 
-    Time staggering (brief §2): pressure *p* is at integer time indices *n*,
+    Time staggering (brief_v0.2.md §2): pressure *p* is at integer time indices *n*,
     velocity *v* at half steps *n+½*. One call does
 
     1. ``zero_rigid_face_velocities`` — outer domain faces ``v_n = 0``

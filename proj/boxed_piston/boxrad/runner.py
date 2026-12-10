@@ -54,7 +54,7 @@ except ImportError:  # pragma: no cover
 _PKG_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_OUTPUT_DIR = _PKG_ROOT / "outputs"
 
-# C1-perf envelope (brief §4): ~375 M cell-updates/s, no surface recording.
+# C1-perf envelope (brief_v0.2.md §4): ~375 M cell-updates/s, no surface recording.
 _C1_CELL_UPDATES_PER_S = 375.0e6
 
 STABILITY_CHECK_INTERVAL = 100

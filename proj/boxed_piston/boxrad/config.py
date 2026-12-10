@@ -373,7 +373,7 @@ CPML_SIDES_BAFFLE = (True, True, True, True, False, True)
 
 
 def _radiator_D(radiator: Radiator) -> float:
-    """Smallest characteristic dimension (m), per brief §2."""
+    """Smallest characteristic dimension (m), per brief_v0.2.md §2."""
     if not radiator.dims:
         raise ValueError("radiator.dims must be non-empty")
     if radiator.shape == "circle":
@@ -574,7 +574,7 @@ class _FMaxForPulse:
 
 
 def pulse_params(cfg: Config, derived: Derived) -> tuple[float, float]:
-    """Gaussian velocity-pulse width ``σ`` and start delay ``t0 = 6σ`` (brief §2)."""
+    """Gaussian velocity-pulse width ``σ`` and start delay ``t0 = 6σ`` (brief_v0.2.md §2)."""
     num = cfg.numerics
     f_max = float(derived.f_max)
     att = math.pow(10.0, -num.pulse_db / 20.0)
@@ -637,7 +637,7 @@ def _config_dict_for_geometry(cfg: Config) -> dict[str, Any]:
 def derive(cfg: Config) -> Derived:
     """Compute derived FDTD parameters from *cfg* (SI units throughout).
 
-    Rules (see brief §2–§3):
+    Rules (see brief_v0.2.md §2–§3):
 
     * **f_max** — ``band.f_max`` if set, else ``min(20 kHz, f at ka=10)`` with
       ``f_ka10 = 10·c/(π·D)`` and ``D`` the smallest radiator dimension.
@@ -845,7 +845,7 @@ def validate(
                 f"{clip / derived.h:.2f} cells (S_grid slightly below S)"
             )
 
-    _ppw_dispersion_ref = 20.0  # brief §2 default; warning is vs realized spacing, not config ppw
+    _ppw_dispersion_ref = 20.0  # brief_v0.2.md §2 default; warning is vs realized spacing, not config ppw
     if derived.ppw_realized < _ppw_dispersion_ref - 1e-9:
         warnings.append(
             f"realized {derived.ppw_realized:.1f} points per wavelength < "

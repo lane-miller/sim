@@ -365,7 +365,7 @@ def _convex_min_width(hull: np.ndarray) -> float:
 
 
 def outline_min_width(outline: Outline) -> float:
-    """Smallest characteristic width (m) from the outer ring (brief §2 / v0.3)."""
+    """Smallest characteristic width (m) from the outer ring (brief_v0.2.md §2 / v0.3)."""
     hull = _convex_hull_2d(outline.outer)
     return _convex_min_width(hull)
 

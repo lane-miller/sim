@@ -596,7 +596,7 @@ When the key is omitted, $s$ is 0.99 unless the grid has cut cells, in which cas
   $(f/f_\mathrm{max})^2 (20/\mathrm{ppw})^2$. The C8 box self-convergence
   (Richardson $p = 2.26$) puts far-field directivity within 0.08 dB of the
   extrapolated result at $kL = 2, 5, 10$. Phase lag accumulates with path
-  length: about 1°/λ on axis at ppw 20 (brief, C2).
+  length: about 1°/λ on axis at ppw 20 (brief_v0.2.md, C2).
 - **cells across the radiator (default 10) controls the near-field and
   edge error.** For a circle in C7 ($ka \le 1.5$),
   $\max|z - z_\mathrm{ref}| = 0.0126$, $0.0065$, and $0.0029$ at 6, 10, and
@@ -653,7 +653,7 @@ printing it.
 
 **Memory, disk, and time.** The C9 case (`configs/c09_box.json`) runs in
 about 6–7 s and produces about 16 MB on an M1 with 8 GB. Larger systems
-follow the brief §4 envelope, measured with C1 at about 375 M
+follow the brief_v0.2.md §4 envelope, measured with C1 at about 375 M
 cell-updates/s:
 
 | Box | f_max at 20 ppw | Cells | Est. RAM | Projected run time |
@@ -1018,7 +1018,7 @@ Errors stop the run (`ValueError`; the CLI prints `error: …` and exits 1):
   short side (C9). It decreases with `cells_across_radiator`.
 - **Dispersion:** about 1 % $|\Delta z|$ at $f_\mathrm{max}$ for ppw 20
   (C8), with an axis phase lag of about 1°/λ. Over long KH paths at the band
-  top the far-field phase error accumulates (brief §8: about 35–42° over
+  top the far-field phase error accumulates (brief_v0.2.md §8: about 35–42° over
   600 mm at 20 kHz).
 - **Fixed offsets:** the Huygens offset is 3 cells. In baffle mode, keep
   the radiator centered: offsets that clip the mask warn (≤ 1 cell) or are
