@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import warnings
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -126,6 +127,13 @@ def _parse_test_source(raw: Any) -> TestSource | None:
 
 def _numerics_from_dict(raw: dict[str, Any]) -> Numerics:
     known = {f.name for f in fields(Numerics)}
+    unknown = set(raw) - known
+    if unknown:
+        warnings.warn(
+            f"numerics: ignoring unknown key(s) {sorted(unknown)}; see docs/design.md section 12",
+            UserWarning,
+            stacklevel=2,
+        )
     blob = {
         k: v
         for k, v in raw.items()

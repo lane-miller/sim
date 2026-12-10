@@ -327,7 +327,7 @@ Stored as `results/zrad_row` (F, N), flagged `mutual_status="recorded_unvalidate
 - **`radiators`:** parametric `{name, <shape>: {...}, position, normal, x_axis, motion}`; STEP `{name, part, axis?, motion}`. Config order; radiator 0 is the legacy radiator. The legacy `radiator` section is optional for parametric and STEP.
 - **Box configs:** the legacy `radiator` section is radiator 0; an optional `radiators` list appends flat radiators on box faces. `geometry` stays `"box"` provided radiator 0 is on the front face.
 - **`environment.planes`:** `[{axis: "x"|"y"|"z", side: "-"|"+", offset}]`, at most one per axis; combine freely with parametric or STEP geometry.
-- **`numerics`:** `small_cell` (`floor`; `merge` raises `NotImplementedError` [L]), `cfl_safety`, `drive_radiators`; hidden `test_source`, `test_motion`. `boundary` and `max_thin_cells` are not config fields; see §12.
+- **`numerics`:** `cfl_safety`, `drive_radiators`; hidden `test_source`, `test_motion`. `boundary`, `max_thin_cells`, and `small_cell` are not config fields; see §12. Unknown keys are dropped with a `UserWarning`.
 - **`Config.to_json`** round-trips parametric and STEP geometry (raw `parts`/`radiators`/`environment` kept); box and baffle output is unchanged [A7].
 - **`Config.source_dir`** is set by `from_json`/`from_file` (§2.5).
 - `.gitignore` ignores `*.json` and re-includes `proj/boxed_piston/configs/**/*.json`.
@@ -452,7 +452,7 @@ C1–C11 (v0.2) stay green unchanged. Numbers and plots: `docs/validation.md`.
 
 | Risk | Effect | Mitigation |
 |---|---|---|
-| Features < ≈ 3 cells (slots, ribs, thin walls) | Poor resolution; walls < 2h may leak | Documented minimum feature size ≈ 3h; dry-run inspection |
+| Features < ≈ 3 cells (slots, ribs, thin walls) | Poor resolution; walls < 2h may leak | Documented minimum feature size ≈ 3h; dry-run inspection; detector raises on any confirmed thin-wall cell (limit fixed at 0) |
 | Small cut cells | Instability | Floor; C17; cfl 0.7 on cut-cell grids |
 | Floor bias | Compliant-wall error | δ_eq/h in report; cfl 0.7 cuts it ≈ 15× |
 | Oblique radiators | O(h) pickup reactance (≈ +0.5% Im z low-f on S4 at 2.5 mm) | C18; margin warning |
@@ -491,8 +491,9 @@ Showcase fixtures leave `cfl_safety` unset (auto). Pinned at 0.99: `c13_sphere_p
 ---
 
 ## 12. Confirmed status (14d, 2026-12-10)
-- The v1 thin-wall leak detector (`thin_wall_cells`) is implemented and runs on every geometry path (box, parametric, STEP), since all three build a `GeomOpCache` through the same `build_geom_op_cache` call. It is not reachable through config: `numerics.max_thin_cells` is not a field of `Numerics`, and `Config.from_dict` silently drops unknown `numerics` keys, so `max_thin` is always resolved to 0 regardless of JSON input (`boxrad/geomop.py`). The detector itself is tested directly, not through config (`tests/test_smallcell.py`).
+- The v1 thin-wall leak detector (`thin_wall_cells`) is implemented and runs on every geometry path (box, parametric, STEP), since all three build a `GeomOpCache` through the same `build_geom_op_cache` call. It is not reachable through config: `numerics.max_thin_cells` is not a field of `Numerics`, and `Config.from_dict` drops unknown `numerics` keys with a `UserWarning` (`config.py`), so `max_thin` is always resolved to 0 regardless of JSON input (`boxrad/geomop.py`). The detector itself is tested directly, not through config (`tests/test_smallcell.py`).
 - `numerics.boundary` does not exist in any form: no `Numerics` field, no `faces` or `staircase` code path, and no test for either mode, on any geometry path (`boxrad/config.py`, `boxrad/smallcell.py`). All grids use cut-cell (α/β) discretization unconditionally.
+- `small_cell` is not a config key; the floor is always on; small-cell merge is `[L]` (§13).
 - C17(a)'s drift threshold is `max |E(n) − E0| / |E0| ≤ 1e-4` over the closed-domain soak, computed in the gate script; current measured value is 1.5e-7 (`showcase/step10a_c17_soak.py`).
 - `Result.environment` and `Result.geometry` do not exist. The closest accessors are `Result.planes` (public, returns the environment-plane list from file metadata) and `Result._built_geometry` (private) (`boxrad/result.py`).
 
