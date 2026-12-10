@@ -1,11 +1,15 @@
 # boxrad: boxed-piston radiation by FDTD
 
+boxrad models the exterior radiation of one rigid body with N rigid piston
+radiators and optional rigid bounding planes, by FDTD with cut cells.
+
 boxrad is a config-driven 3-D acoustic FDTD solver: a staggered (Yee) grid,
-second order in space and time, with float32 fields and a CPML absorber. It
-models a rigid piston flush in one face of a rigid rectangular box, or in an
-infinite rigid baffle. The piston moves with uniform normal velocity, and
-$v_n = 0$ everywhere else. One impulse run covers the whole band and writes an
-HDF5 file. The `Result` API reads that file and returns:
+second order in space and time, with float32 fields and a CPML absorber.
+The rigid body is a rectangular box, an infinite rigid baffle, or parametric
+or STEP-imported geometry. Each piston radiator moves with uniform normal
+velocity, and $v_n = 0$ everywhere else on the body. One impulse run covers
+the whole band and writes an HDF5 file. The `Result` API reads that file and
+returns:
 
 - the radiation impedance $z_\mathrm{rad}(f)$, plus acoustic and mechanical $Z$;
 - the complex far-field directivity (phase referenced to the radiator

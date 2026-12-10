@@ -31,6 +31,12 @@ validity limits, see the [user guide](user_guide.md).
 written with **0.1.x** remain readable, but `Result.field`, `Result.surface_p`,
 and `Result.directivity` near $f_\mathrm{max}$ can carry decimation alias bias.
 **Regenerate** enclosure `.h5` files with boxrad 0.2.0 or newer after upgrading.
+This remains the minimum version for box-only use.
+
+**Version 0.3.0:** parametric geometry, STEP geometry, rigid planes, and
+multi-radiator files are new in 0.3.0; use of any of them requires boxrad
+0.3.0 or newer (see the sections below). After any boxrad version change,
+reinstall boxrad editable in both environments (acs-lpm and boxrad).
 
 Set the boxrad radiator to the driver's effective radiating area. boxrad
 uses the discretized area `Result.S_grid` ($h^2\sum w$) in every conversion.
@@ -38,6 +44,63 @@ It is printed by `boxrad-info` and plotted by `boxrad-plot --face` (title
 `S_grid = …, S = …`). Use `S_grid`, not the nominal $S_d$, when converting
 between $z$, $Z_A$, $Z_M$, and volume velocity, so the results stay
 consistent.
+
+## Legacy view
+
+The default `Result` (no `frame=`, box config) is unchanged from 0.2.0: it is
+radiator 0 in its local frame, with the same names, signatures, shapes, and
+units as before (`.z`, `.Z_acoustic`, `.Z_mechanical`, `.field`,
+`.directivity`, `.surface_p`, `.power`, `.directivity_index`, `.summary()`,
+`.accuracy`, `.S_grid`, `.band`, `.meta["boxrad_version"]`, `.config`,
+`.derived`). Box `.h5` files are unchanged, and acs-lpm needs no code change
+to keep using them.
+
+## Parametric and STEP files
+
+For `config.geometry != "box"`, the `config.geometry == "box"` string
+compare that acs-lpm's interior guard relies on is False, so that guard
+(which assumes the enclosure lies in $z\in[-D,0]$) is skipped. `Result.inside(pts)`
+is an opt-in replacement: a solid winding test (or behind-a-plane test) that
+acs-lpm can call directly instead of the box-only $z$-range check.
+`BoxradField`'s pose is set to radiator 0's local frame, the same frame the
+legacy view uses.
+
+## Multi-radiator
+
+A multi-radiator run writes `out.h5` for radiator 0 (legacy view) plus one
+sibling `out.r{j}_{name}.h5` per other radiator; each sibling is a complete
+single-radiator file. acs-lpm should build one `BoxRadiationLoad` per
+radiator, one per file, and use only the diagonal $Z_{ii}$ from each — not
+`Result.Z_matrix(f)`, whose off-diagonal (mutual) terms are recorded but
+flagged `mutual_status="recorded_unvalidated"`. Combine radiated fields with
+`Result.field_sum(points, f, U)` (or an equivalent acs-lpm superposition),
+which sums per-radiator contributions in the world frame. The
+`results/zrad_row` dataset is recorded in each file but is unvalidated and
+is not consumed by the legacy view or by acs-lpm.
+
+## Planes
+
+With `environment.planes` configured, `field()` and `directivity()` raise
+`ValueError` for points or directions in the solid half-space;
+`directivity()` can instead return NaN there with `allow_masked=True`.
+`directivity_index()` does not raise: with $n_p$ planes it adds
+$10\log_{10}2^{n_p}$ to the full-sphere DI (design.md §5.2), so acs-lpm's
+power-consistency relation still holds. Do not mix a plane model with
+analytic `RadiatingSurface` sources: `RadiatingSurface` has no planes
+concept, and combining the two gives a physically inconsistent result.
+
+## Frames
+
+Box and baffle geometry have an identity pose; parametric and STEP geometry
+carry a real per-radiator world pose. boxrad output plugs into acs-lpm's
+pose transform via each radiator's local frame: a single object pose placing
+the world frame ($T_{\text{sys}\leftarrow\text{world}}\cdot
+T_{\text{world}\leftarrow\text{local}}$) is tracked as a backlog item [L].
+`field`, `directivity`, `directivity_index`, and `inside` all take a `frame=`
+keyword; `field_sum` always evaluates internally in the world frame. The
+sketch below stays in the legacy (box, single-radiator, local-frame) view;
+see the sections above for parametric/STEP, multi-radiator, and planes
+usage.
 
 ## Radiation load (impedance)
 
