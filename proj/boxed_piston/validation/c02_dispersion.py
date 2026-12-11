@@ -167,13 +167,14 @@ def build_dispersion_domain(
     ppw: float,
     n: int,
     cpml_cells: int = _CPML_CELLS,
+    cfl_safety: float = 0.99,
 ) -> tuple[Grid, object, Config, object, UpdateCoeffs, object]:
     """Uniform ``n³`` free-field grid with *h* from ``f_ref`` and target *ppw*."""
     num = Numerics(
         cpml_cells=cpml_cells,
         gap_cells=0,
         ppw=ppw,
-        cfl_safety=0.99,
+        cfl_safety=cfl_safety,
         cell_budget=10**12,
         cells_across_radiator=10,
     )
@@ -371,11 +372,12 @@ def quick_geometry_feasible(
     f_ref: float,
     ppw: float,
     cpml: int,
+    cfl_safety: float = 0.99,
 ) -> tuple[bool, str]:
     n = pick_grid_n(quick=True, cpml=cpml)
     dist = _QUICK_DIST_CELLS
     g, d, cfg, *_ = build_dispersion_domain(
-        f_ref=f_ref, ppw=ppw, n=n, cpml_cells=cpml
+        f_ref=f_ref, ppw=ppw, n=n, cpml_cells=cpml, cfl_safety=cfl_safety
     )
     ic = jc = kc = _center_index(n)
     raw = _ray_indices(n, cpml=cpml, dist_cells=dist)
@@ -1578,6 +1580,12 @@ def main() -> int:
         action="store_true",
         help="No FDTD HDF5 in this script; reserved for validation CLI consistency",
     )
+    parser.add_argument(
+        "--cfl",
+        type=float,
+        default=0.99,
+        help="CFL safety factor for the FDTD time step (default 0.99)",
+    )
     args = parser.parse_args()
     with vc.keep_awake("c02_dispersion"):
         return _c02_body(args)
@@ -1593,7 +1601,7 @@ def _c02_body(args: argparse.Namespace) -> int:
     box_mm = tuple(float(x.strip()) for x in args.box_mm.split(",") if x.strip())
     if args.quick:
         ok, msg = quick_geometry_feasible(
-            f_ref=args.f_ref, ppw=args.ppw, cpml=_CPML_CELLS
+            f_ref=args.f_ref, ppw=args.ppw, cpml=_CPML_CELLS, cfl_safety=args.cfl
         )
         if not ok:
             print(f"ERROR: {msg}", file=sys.stderr)
@@ -1601,7 +1609,7 @@ def _c02_body(args: argparse.Namespace) -> int:
     run_timer.begin("setup")
     n, dist_cells, geo_label = plan_geometry(quick=args.quick)
     g, d, cfg, cpml_st, coeffs, slabs = build_dispersion_domain(
-        f_ref=args.f_ref, ppw=args.ppw, n=n, cpml_cells=_CPML_CELLS
+        f_ref=args.f_ref, ppw=args.ppw, n=n, cpml_cells=_CPML_CELLS, cfl_safety=args.cfl
     )
     ic = jc = kc = _center_index(n)
     raw_rays = _ray_indices(n, cpml=_CPML_CELLS, dist_cells=dist_cells)
@@ -1764,6 +1772,7 @@ def _c02_body(args: argparse.Namespace) -> int:
         "timestamp_utc": ts,
         "f_ref_hz": args.f_ref,
         "ppw_target": args.ppw,
+        "cfl": args.cfl,
         "quick": args.quick,
         "grid_n": n,
         "cpml_cells": _CPML_CELLS,
