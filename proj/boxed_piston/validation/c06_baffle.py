@@ -7,7 +7,6 @@ import argparse
 import json
 import math
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +47,18 @@ _G3_DB = 0.3
 _G3_PHASE_DEG = 5.0
 _G3_DIR_DB = 0.5
 _C1_UPDATES_PER_S = 375.0e6
+_G3_HF_KA = 5.0
+_G3_FLOOR_DB = -20.0
+_G3_NULL_DEG = 1.0
+_G3_NULL_WIN_DEG = 3.0
+_J1_ZEROS = (
+    3.8317059702,
+    7.0155866698,
+    10.1734681351,
+    13.3236919363,
+    16.4706300509,
+    19.6158585105,
+)
 
 
 def _geometry(cfg: Config, d: object) -> tuple[float, float]:
@@ -171,6 +182,13 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Keep FDTD HDF5 under proj/boxed_piston/outputs/ (default: temporary)",
     )
+    parser.add_argument(
+        "--ka",
+        nargs="+",
+        type=float,
+        default=[1.0, 3.0, 5.0],
+        help="ka targets for G3 far-field/directivity checks",
+    )
     args = parser.parse_args(argv)
     with vc.keep_awake("c06_baffle"):
         return _c06_body(args)
@@ -179,6 +197,13 @@ def main(argv: list[str] | None = None) -> int:
 def _c06_body(args: argparse.Namespace) -> int:
     cfg = Config.from_json(args.config.read_text(encoding="utf-8"))
     d = derive(cfg)
+    for ka_tgt in args.ka:
+        f_hz_check = ka_tgt * cfg.air.c / (math.pi * cfg.radiator.dims[0])
+        if f_hz_check > d.f_max:
+            raise ValueError(
+                f"--ka target {ka_tgt:g} (f={f_hz_check:.1f} Hz) exceeds "
+                f"f_max={d.f_max:.1f} Hz"
+            )
     ram_limit = float(args.ram_gb) * 1e9
     est = estimate_memory_bytes(d.nx, d.ny, d.nz, d.cpml_cells)
     if est > ram_limit:
@@ -187,7 +212,6 @@ def _c06_body(args: argparse.Namespace) -> int:
         )
 
     timer = vc.RunTimer()
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     args.out.mkdir(parents=True, exist_ok=True)
 
     vc.require_h5_disk(
@@ -252,14 +276,14 @@ def _c06_body(args: argparse.Namespace) -> int:
         win_h = causal_end_taper(n_samp)
         p_win = p_ts * win_h[:, np.newaxis]
         vn_win = vn_ts * win_h[:, np.newaxis]
-        theta = np.linspace(0.0, 0.5 * math.pi, 91)
+        theta = np.linspace(0.0, 0.5 * math.pi, 361)
         dir_ax = np.column_stack(
             [np.sin(theta), np.zeros_like(theta), np.cos(theta)]
         )
         r_far = 100.0 * a
         from scipy.special import j1
 
-        for ka_tgt in (1.0, 3.0, 5.0):
+        for ka_tgt in args.ka:
             f_hz = ka_tgt * c / (math.pi * cfg.radiator.dims[0])
             with vc.timed_section(f"huygens spectrum ka={ka_tgt:g} f={f_hz:.1f} Hz"):
                 V = complex(spectrum(v_rad, t_rad, f_hz))
@@ -339,6 +363,59 @@ def _c06_body(args: argparse.Namespace) -> int:
                 "dir_max_db_err": dir_max,
                 "dir_pass": bool(dir_pass),
             }
+            g3[f"ka{ka_tgt:.0f}"]["ka_tgt"] = float(ka_tgt)
+
+            if ka_tgt > _G3_HF_KA:
+                dir_mask_f = pat_db >= _G3_FLOOR_DB
+                if np.any(dir_mask_f):
+                    dir_masked_db = float(np.max(np.abs(dir_db_err[dir_mask_f])))
+                else:
+                    dir_masked_db = float(np.max(np.abs(dir_db_err)))
+
+                fdtd_db = 20.0 * np.log10(np.maximum(rel_fd, 1e-30))
+                theta_deg = np.rad2deg(theta)
+                dtheta_deg = float(theta_deg[1] - theta_deg[0])
+                nulls: list[dict[str, float]] = []
+                for j_zero in _J1_ZEROS:
+                    if j_zero >= ka_tgt:
+                        continue
+                    theta_ref_deg = math.degrees(math.asin(j_zero / ka_tgt))
+                    win = np.abs(theta_deg - theta_ref_deg) <= _G3_NULL_WIN_DEG
+                    idx_win = np.flatnonzero(win)
+                    if idx_win.size == 0:
+                        continue
+                    i_min = int(idx_win[np.argmin(fdtd_db[idx_win])])
+                    if 0 < i_min < theta_deg.size - 1:
+                        y0 = float(fdtd_db[i_min - 1])
+                        y1 = float(fdtd_db[i_min])
+                        y2 = float(fdtd_db[i_min + 1])
+                        denom = y0 - 2.0 * y1 + y2
+                        delta = 0.5 * (y0 - y2) / denom if abs(denom) > 1e-12 else 0.0
+                        delta = max(-1.0, min(1.0, delta))
+                        theta_fdtd_deg = float(theta_deg[i_min]) + delta * dtheta_deg
+                    else:
+                        theta_fdtd_deg = float(theta_deg[i_min])
+                    err_deg = abs(theta_fdtd_deg - theta_ref_deg)
+                    nulls.append(
+                        {
+                            "theta_ref_deg": float(theta_ref_deg),
+                            "theta_fdtd_deg": float(theta_fdtd_deg),
+                            "err_deg": float(err_deg),
+                        }
+                    )
+                null_max_deg = float(max((n["err_deg"] for n in nulls), default=0.0))
+                dir_pass_hf = dir_masked_db <= _G3_DIR_DB and all(
+                    n["err_deg"] <= _G3_NULL_DEG for n in nulls
+                )
+                g3[f"ka{ka_tgt:.0f}"].update(
+                    {
+                        "dir_masked_db": dir_masked_db,
+                        "nulls": nulls,
+                        "null_max_deg": null_max_deg,
+                        "dir_pass": bool(dir_pass_hf),
+                        "probes_report_only": True,
+                    }
+                )
 
             if probe_centers is not None and probe_p_ts is not None and t_probe is not None:
                 win_pr = causal_end_taper(probe_p_ts.shape[0])
@@ -379,7 +456,7 @@ def _c06_body(args: argparse.Namespace) -> int:
             and v.get("dir_pass", False)
             for v in g3.values()
         )
-        gate = g1_pass and g2_pass
+        gate = g1_pass and g2_pass and g3_pass
 
     def _gate_line(name: str, passed: bool, detail: str) -> None:
         mark = "PASS" if passed else "FAIL"
@@ -411,6 +488,20 @@ def _c06_body(args: argparse.Namespace) -> int:
             f"(ref≥−20 dB, tol {_G3_DIR_DB}); "
             f"report H_FF−H_KH {v.get('ff_vs_kh_db', float('nan')):+.2f} dB",
         )
+    print("  G3 summary (per ka target):")
+    for key in sorted(g3.keys()):
+        v = g3[key]
+        ok_xfer = abs(v["db_err"]) <= _G3_DB and v["phase_err_deg"] <= _G3_PHASE_DEG
+        ok_dir = bool(v.get("dir_pass", False))
+        ok = ok_xfer and ok_dir
+        dir_metric = "masked+nulls" if "dir_masked_db" in v else "full-range"
+        null_str = f"{v['null_max_deg']:.3f}" if "null_max_deg" in v else "-"
+        print(
+            f"    {key}: ka={v.get('ka_tgt', float('nan')):.3g} f={v['f_hz']:.1f} Hz  "
+            f"on-axis Δ={v['db_err']:+.2f} dB ∠{v['phase_err_deg']:.1f}°  "
+            f"dir({dir_metric})  null_max={null_str}°  "
+            f"{'PASS' if ok else 'FAIL'}"
+        )
     print("  G3-probe (report): transfer H = P/V vs V(radiator times_p spectrum)")
     for key in sorted(g3_probe.keys()):
         print(f"    {key} @ {g3.get(key, {}).get('f_hz', float('nan')):.1f} Hz")
@@ -421,15 +512,16 @@ def _c06_body(args: argparse.Namespace) -> int:
                 f"H_exact−H_FDTD {row['exact_db']:+.2f} dB, ∠{row['exact_phase_deg']:+.1f}°"
             )
     print(f"  tail: report-only  last-5% peak = {tail_db:.1f} dB re run peak (target ≤ −80 dB)")
-    print(f"  overall gate: {'PASS' if gate else 'FAIL'}  (G1 ∧ G2)")
-    print(f"  G3 summary pass: {'yes' if g3_pass else 'no'} (informational)")
+    print(f"  overall gate: {'PASS' if gate else 'FAIL'}  (G1 ∧ G2 ∧ G3)")
+    print(f"  G3 pass: {'yes' if g3_pass else 'no'} (gated)")
 
-    png_z = None if args.no_plot else args.out / f"c06_baffle_{stamp}.png"
+    png_z = None if args.no_plot else args.out / f"{args.config.stem}.png"
     if png_z is not None:
         maybe_plot_z(ka, z, z_ref, png_z, a=a)
 
     payload: dict[str, Any] = {
         "config": str(args.config),
+        "ka_targets": list(args.ka),
         "grid": {"nx": d.nx, "ny": d.ny, "nz": d.nz},
         "n_steps": d.n_steps,
         "h": d.h,
@@ -449,7 +541,7 @@ def _c06_body(args: argparse.Namespace) -> int:
         "g3_pass": g3_pass,
         "wall_s_est": d.n_steps * d.total_cells / _C1_UPDATES_PER_S,
     }
-    out_json = args.out / f"c06_baffle_{stamp}.json"
+    out_json = args.out / f"{args.config.stem}.json"
     out_json.write_text(json.dumps(vc.to_json_safe(payload), indent=2), encoding="utf-8")
     print(f"\nWrote {out_json}")
     return 0 if gate else 1
