@@ -225,12 +225,29 @@ def _ru_maxrss_bytes() -> int:
     return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
 
 
+def _ru_maxrss_gb() -> float:
+    raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    bytes_ = raw if sys.platform == "darwin" else raw * 1024
+    return bytes_ / 1e9
+
+
 def _timed_call(label: str, fn: Any) -> dict[str, Any]:
+    print(f"[a2_envelope] start {label}", flush=True)
     t0 = time.perf_counter()
     fn()
     wall_s = time.perf_counter() - t0
     rss_bytes = _ru_maxrss_bytes()
-    return {"label": label, "wall_time_s": wall_s, "rss_after_bytes": rss_bytes}
+    peak_rss_gb_after = _ru_maxrss_gb()
+    print(
+        f"[a2_envelope] done {label}: {wall_s:.4f} s, peak RSS so far {peak_rss_gb_after:.2f} GB",
+        flush=True,
+    )
+    return {
+        "label": label,
+        "wall_time_s": wall_s,
+        "rss_after_bytes": rss_bytes,
+        "peak_rss_gb_after": peak_rss_gb_after,
+    }
 
 
 def run_post(h5_path: Path) -> dict[str, Any]:
@@ -297,15 +314,23 @@ def _print_post_table(payload: dict[str, Any]) -> None:
     print()
     print("=== A2-envelope --post results ===")
     print(f"file: {payload['h5_path']}  (native z frequencies: {payload['n_native_f']})")
-    header = f"{'call':>42} {'wall(s)':>10} {'rss_after':>12}"
+    header = f"{'call':>42} {'wall(s)':>10} {'rss_after':>12} {'peak_rss(GB)':>12}"
     print(header)
     for rec in payload["calls"]:
-        print(f"{rec['label']:>42} {rec['wall_time_s']:>10.4f} {_fmt_bytes(rec['rss_after_bytes']):>12}")
+        print(
+            f"{rec['label']:>42} {rec['wall_time_s']:>10.4f} "
+            f"{_fmt_bytes(rec['rss_after_bytes']):>12} {rec['peak_rss_gb_after']:>12.2f}"
+        )
 
 
 def _run_post(args: argparse.Namespace) -> int:
     payload = run_post(args.post)
     _print_post_table(payload)
+    overall_peak_gb = max(rec["peak_rss_gb_after"] for rec in payload["calls"])
+    status = "PASS" if overall_peak_gb < 3.0 else "FAIL"
+    print(
+        f"\n[a2_envelope] overall peak RSS {overall_peak_gb:.2f} GB (target < 3 GB): {status}"
+    )
     out_path = _POST_OUT
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf-8") as f:
