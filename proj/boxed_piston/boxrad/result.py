@@ -34,7 +34,8 @@ from boxrad.post.images import (
 from boxrad.post.transfer import (
     kh_huygens_pressure_at_points,
     load_box_surface_spectrum,
-    load_huygens_spectra,
+    load_huygens_spectra_multi,
+    load_radiator_velocity_spectrum,
     probe_fdtd_pressure_spectrum,
     wall_patches_transfer_at_frequencies,
 )
@@ -708,11 +709,31 @@ class Result:
     def _huygens_at_f(self, f_hz: float) -> tuple[SurfacePatches, complex, np.ndarray, np.ndarray]:
         key = float(f_hz)
         if key not in self._spectra_cache:
-            self._spectra_cache[key] = load_huygens_spectra(self.path, self.derived, key)
+            self._prefetch_huygens(np.array([key], dtype=_F64))
         return self._spectra_cache[key]
 
+    def _prefetch_huygens(self, f_arr: np.ndarray) -> None:
+        """Load every not-yet-cached frequency in ``f_arr`` with one call."""
+        missing: list[float] = []
+        seen: set[float] = set()
+        for f_hz in f_arr:
+            key = float(f_hz)
+            if key not in self._spectra_cache and key not in seen:
+                missing.append(key)
+                seen.add(key)
+        if not missing:
+            return
+        patches, V, p_face, vn_face = load_huygens_spectra_multi(
+            self.path, self.derived, np.asarray(missing, dtype=_F64)
+        )
+        for i, key in enumerate(missing):
+            self._spectra_cache[key] = (patches, complex(V[i]), p_face[i], vn_face[i])
+
     def _radiator_v_at_f(self, f_hz: float) -> complex:
-        return self._huygens_at_f(f_hz)[1]
+        key = float(f_hz)
+        if key in self._spectra_cache:
+            return self._spectra_cache[key][1]
+        return load_radiator_velocity_spectrum(self.path, self.derived, key)
 
     def _surface_kind(self) -> str:
         m = self.meta.get("surface_kind")
@@ -729,7 +750,7 @@ class Result:
         f_h5 = self._file()
         if "surface" not in f_h5 or "p_t" not in f_h5["surface"]:
             raise ValueError("HDF5 has no surface/p_t time series")
-        p_ts = np.asarray(f_h5["surface/p_t"][()], dtype=_F64)
+        p_ts = np.asarray(f_h5["surface/p_t"][()])
         t_p = np.asarray(f_h5["surface/times_p"][()], dtype=_F64)
         return wall_patches_transfer_at_frequencies(
             p_ts,
@@ -944,6 +965,7 @@ class Result:
         geom = self.config.geometry
         kh_geom = "box" if geom == "parametric" or self.planes else geom
         close: np.ndarray | None = None
+        self._prefetch_huygens(f_arr)
         for fi, f_hz in enumerate(f_arr):
             patches, v_ref, p_face, vn_face = self._huygens_at_f(float(f_hz))
             if close is None:
@@ -1068,6 +1090,7 @@ class Result:
         c = float(self.config.air.c)
         image_z = None if self.planes else self._image_plane_z()
         out = np.zeros((f_arr.size, n_dir), dtype=_C128)
+        self._prefetch_huygens(f_arr)
         for fi, f_hz in enumerate(f_arr):
             patches, v_ref, p_face, vn_face = self._huygens_at_f(float(f_hz))
             patches, p_face, vn_face = self._expand_huygens(patches, p_face, vn_face)
@@ -1242,6 +1265,7 @@ class Result:
         r_far = 50.0 * max(d.realized_W, d.realized_H, d.realized_D, d.h)
         r_mat, t_pose = self.pose
         out = np.zeros(f_arr.size, dtype=_F64)
+        self._prefetch_huygens(f_arr)
         for fi, f_hz in enumerate(f_arr):
             patches, v_ref, p_face, vn_face = self._huygens_at_f(float(f_hz))
             patches, p_face, vn_face = self._expand_huygens(patches, p_face, vn_face)

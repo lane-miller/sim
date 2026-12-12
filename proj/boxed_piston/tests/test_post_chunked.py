@@ -311,7 +311,6 @@ def test_kh_far_field_chunked_matches_ref() -> None:
                 )
 
 
-@pytest.mark.slow
 def test_kh_far_field_memory_bounded() -> None:
     import tracemalloc
 
@@ -567,3 +566,46 @@ def test_huygens_multi_memory_bounded(tmp_path: Path) -> None:
     assert new_peak < 0.4 * ref_peak, (
         f"new peak {new_mib:.3f} MiB not < 0.4 * ref peak {ref_mib:.3f} MiB"
     )
+
+
+# --- Step A2b-3b: _prefetch_huygens shares one load across post calls -------
+
+
+def test_prefetch_single_read(box_h5: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import boxrad.result as result_mod
+
+    calls = {"n": 0}
+    orig = result_mod.load_huygens_spectra_multi
+
+    def counting(*args, **kwargs):
+        calls["n"] += 1
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(result_mod, "load_huygens_spectra_multi", counting)
+
+    with Result(box_h5) as result:
+        f_min, f_max = result.band
+        freqs = f_max * np.array([0.2, 0.5, 0.9], dtype=np.float64)
+
+        theta = np.deg2rad(np.array([0.0, 30.0, 90.0]))
+        phi = np.deg2rad(np.array([0.0, 60.0, 180.0]))
+        result.directivity(theta, phi, freqs)
+        assert calls["n"] == 1, f"directivity triggered {calls['n']} loads, expected 1"
+
+        result.directivity_index(freqs)
+        assert calls["n"] == 1, f"directivity_index triggered another load ({calls['n']} total)"
+
+        arc_theta = np.linspace(0.0, np.pi, 5)
+        arc_points = np.column_stack(
+            [np.sin(arc_theta), np.zeros_like(arc_theta), np.cos(arc_theta)]
+        )
+        result.field(arc_points, freqs, frame="world")
+        assert calls["n"] == 1, f"field triggered another load ({calls['n']} total)"
+
+        kind = result._surface_kind()
+        if kind == "wall_patches":
+            result.surface_p(freqs)
+        else:
+            pts = result.surface_points(frame="world")
+            result.surface_p(pts, freqs)
+        assert calls["n"] == 1, f"surface_p triggered another load ({calls['n']} total)"

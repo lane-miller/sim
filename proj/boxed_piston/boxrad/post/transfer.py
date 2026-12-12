@@ -14,7 +14,7 @@ from boxrad.post.kirchhoff import (
     dpdn_from_vn,
     kh_pressure,
 )
-from boxrad.post.spectra import spectrum, spectrum_rows
+from boxrad.post.spectra import _n_pad_for_frequencies, spectrum, spectrum_rows, uniform_dt
 from boxrad.post.zrad import causal_end_taper
 from boxrad.source import velocity_pulse
 
@@ -60,6 +60,10 @@ def wall_patches_transfer_at_frequencies(
     win = causal_end_taper(int(p_ts.shape[0]))
     p_f = np.empty((f_arr.size, ncol), dtype=_C128)
     col_block = 8192
+    u = uniform_dt(times_p)
+    if u is not None:
+        n_pad = _n_pad_for_frequencies(int(p_ts.shape[0]), u[1], f_arr, None)
+        col_block = min(col_block, max(1, (256 << 20) // (32 * n_pad)))
     for c0 in range(0, ncol, col_block):
         c1 = min(c0 + col_block, ncol)
         blk = np.asarray(p_ts[:, c0:c1], dtype=_F64)
@@ -189,8 +193,15 @@ def load_huygens_spectra_multi(
         ncol_p = int(f["huygens/p_face"].shape[1])
         p_face = np.empty((f_arr.size, ncol_p), dtype=_C128)
         raw = f["huygens/p_face"][()]
-        for c0 in range(0, ncol_p, col_block):
-            c1 = min(c0 + col_block, ncol_p)
+        col_block_p = col_block
+        u_p = uniform_dt(t_p)
+        if u_p is not None:
+            n_pad_p = max(
+                _n_pad_for_frequencies(n_samp, u_p[1], np.array([fi]), None) for fi in f_arr
+            )
+            col_block_p = min(col_block, max(1, (256 << 20) // (32 * n_pad_p)))
+        for c0 in range(0, ncol_p, col_block_p):
+            c1 = min(c0 + col_block_p, ncol_p)
             blk = np.asarray(raw[:, c0:c1], dtype=_F64)
             blk_win = blk * win[:, np.newaxis]
             for i, fi in enumerate(f_arr):
@@ -202,8 +213,15 @@ def load_huygens_spectra_multi(
         ncol_v = int(f["huygens/vn"].shape[1])
         vn_face = np.empty((f_arr.size, ncol_v), dtype=_C128)
         raw = f["huygens/vn"][()]
-        for c0 in range(0, ncol_v, col_block):
-            c1 = min(c0 + col_block, ncol_v)
+        col_block_v = col_block
+        u_v = uniform_dt(t_v)
+        if u_v is not None:
+            n_pad_v = max(
+                _n_pad_for_frequencies(n_samp, u_v[1], np.array([fi]), None) for fi in f_arr
+            )
+            col_block_v = min(col_block, max(1, (256 << 20) // (32 * n_pad_v)))
+        for c0 in range(0, ncol_v, col_block_v):
+            c1 = min(c0 + col_block_v, ncol_v)
             blk = np.asarray(raw[:, c0:c1], dtype=_F64)
             blk_win = blk * win[:, np.newaxis]
             for i, fi in enumerate(f_arr):
