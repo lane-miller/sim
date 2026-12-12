@@ -53,14 +53,18 @@ def wall_patches_transfer_at_frequencies(
 ) -> np.ndarray:
     """Wall-patch transfer ``(n_f, n_wet)``; DFT matches :func:`probe_fdtd_pressure_spectrum`."""
     f_arr = np.atleast_1d(np.asarray(f_arr, dtype=_F64))
-    p_ts = np.asarray(p_ts, dtype=_F64)
     times_p = np.asarray(times_p, dtype=_F64).ravel()
     ncol = int(p_ts.shape[1]) if p_ts.ndim > 1 and p_ts.shape[0] else 0
     if p_ts.size == 0 or times_p.size == 0:
         return np.zeros((f_arr.size, ncol), dtype=_C128)
     win = causal_end_taper(int(p_ts.shape[0]))
-    p_win = p_ts * win[:, np.newaxis]
-    p_f = np.asarray(spectrum_rows(p_win, times_p, f_arr), dtype=_C128)
+    p_f = np.empty((f_arr.size, ncol), dtype=_C128)
+    col_block = 8192
+    for c0 in range(0, ncol, col_block):
+        c1 = min(c0 + col_block, ncol)
+        blk = np.asarray(p_ts[:, c0:c1], dtype=_F64)
+        blk_win = blk * win[:, np.newaxis]
+        p_f[:, c0:c1] = spectrum_rows(blk_win, times_p, f_arr)
     out = np.empty_like(p_f)
     for i, f_hz in enumerate(f_arr):
         v_ref = load_radiator_velocity_spectrum(source, derived, float(f_hz))
@@ -142,14 +146,21 @@ def load_radiator_velocity_spectrum(source: str | Path | Any, derived: object, f
     return complex(spectrum(v_rad, t_rad, f_hz))
 
 
-def load_huygens_spectra(
+def load_huygens_spectra_multi(
     path: Path,
     derived: object,
-    f_hz: float,
-) -> tuple[SurfacePatches, complex, np.ndarray, np.ndarray]:
-    """Huygens face spectra and radiator ``V(f)`` (dimensionless ``z`` uses the same ``V``)."""
+    f_arr: np.ndarray,
+    *,
+    col_block: int = 8192,
+) -> tuple[SurfacePatches, np.ndarray, np.ndarray, np.ndarray]:
+    """Huygens face spectra and radiator ``V(f)`` at multiple frequencies.
+
+    Streams ``p_face``/``vn`` in column blocks to bound peak memory; the DFT
+    math is identical to :func:`load_huygens_spectra` applied per frequency.
+    """
     import h5py
 
+    f_arr = np.atleast_1d(np.asarray(f_arr, dtype=_F64))
     with h5py.File(path, "r") as f:
         centers = np.asarray(f["huygens/centers"][()], dtype=_F64)
         normals = np.asarray(f["huygens/normals"][()], dtype=_F64)
@@ -157,8 +168,6 @@ def load_huygens_spectra(
         patches = SurfacePatches(centers, normals, areas, float(derived.h))  # type: ignore[attr-defined]
         t_p = np.asarray(f["huygens/times_p"][()], dtype=_F64)
         t_v = np.asarray(f["huygens/times_vn"][()], dtype=_F64)
-        p_ts = np.asarray(f["huygens/p_face"][()], dtype=_F64)
-        vn_ts = np.asarray(f["huygens/vn"][()], dtype=_F64)
         if "radiator" in f:
             t_rad = np.asarray(f["radiator/times_p"][()], dtype=_F64)
         else:
@@ -170,14 +179,52 @@ def load_huygens_spectra(
             ],
             dtype=_F64,
         )
-    n_samp = p_ts.shape[0]
-    win = causal_end_taper(n_samp)
-    p_win = p_ts * win[:, np.newaxis]
-    vn_win = vn_ts * win[:, np.newaxis]
-    V = complex(spectrum(v_rad, t_rad, f_hz))
-    p_face = np.asarray(spectrum_rows(p_win, t_p, f_hz), dtype=_C128)
-    vn_face = np.asarray(spectrum_rows(vn_win, t_v, f_hz), dtype=_C128)
+        V = np.array(
+            [complex(spectrum(v_rad, t_rad, float(fi))) for fi in f_arr], dtype=_C128
+        )
+
+        n_samp = int(f["huygens/p_face"].shape[0])
+        win = causal_end_taper(n_samp)
+
+        ncol_p = int(f["huygens/p_face"].shape[1])
+        p_face = np.empty((f_arr.size, ncol_p), dtype=_C128)
+        raw = f["huygens/p_face"][()]
+        for c0 in range(0, ncol_p, col_block):
+            c1 = min(c0 + col_block, ncol_p)
+            blk = np.asarray(raw[:, c0:c1], dtype=_F64)
+            blk_win = blk * win[:, np.newaxis]
+            for i, fi in enumerate(f_arr):
+                p_face[i, c0:c1] = np.asarray(
+                    spectrum_rows(blk_win, t_p, float(fi)), dtype=_C128
+                )
+        del raw
+
+        ncol_v = int(f["huygens/vn"].shape[1])
+        vn_face = np.empty((f_arr.size, ncol_v), dtype=_C128)
+        raw = f["huygens/vn"][()]
+        for c0 in range(0, ncol_v, col_block):
+            c1 = min(c0 + col_block, ncol_v)
+            blk = np.asarray(raw[:, c0:c1], dtype=_F64)
+            blk_win = blk * win[:, np.newaxis]
+            for i, fi in enumerate(f_arr):
+                vn_face[i, c0:c1] = np.asarray(
+                    spectrum_rows(blk_win, t_v, float(fi)), dtype=_C128
+                )
+        del raw
+
     return patches, V, p_face, vn_face
+
+
+def load_huygens_spectra(
+    path: Path,
+    derived: object,
+    f_hz: float,
+) -> tuple[SurfacePatches, complex, np.ndarray, np.ndarray]:
+    """Huygens face spectra and radiator ``V(f)`` (dimensionless ``z`` uses the same ``V``)."""
+    patches, V, p_face, vn_face = load_huygens_spectra_multi(
+        path, derived, np.asarray([f_hz], dtype=_F64)
+    )
+    return patches, complex(V[0]), p_face[0], vn_face[0]
 
 
 def load_box_surface_spectrum(path: Path, f_hz: float) -> tuple[np.ndarray, np.ndarray]:

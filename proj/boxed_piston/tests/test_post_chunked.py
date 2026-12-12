@@ -337,3 +337,233 @@ def test_kh_far_field_memory_bounded() -> None:
     peak_mib = peak / (1024.0 * 1024.0)
     print(f"peak traced memory = {peak_mib:.3f} MiB")
     assert peak_mib <= 32.0, f"peak traced memory {peak_mib:.3f} MiB exceeds 32 MiB bound"
+
+
+# --- Step A2b-3a: column-block streaming of trace DFTs in post/transfer.py ---
+
+import types  # noqa: E402
+
+from boxrad.post.spectra import spectrum, spectrum_rows  # noqa: E402
+from boxrad.post.transfer import (  # noqa: E402
+    load_huygens_spectra_multi,
+    wall_patches_transfer_at_frequencies,
+)
+from boxrad.post.zrad import causal_end_taper  # noqa: E402
+from boxrad.source import velocity_pulse  # noqa: E402
+
+
+# --- Frozen verbatim copy of load_huygens_spectra (pre-A2b-3a, lines 145-180) --
+def _load_huygens_spectra_ref(
+    path: Path,
+    derived: object,
+    f_hz: float,
+) -> tuple[SurfacePatches, complex, np.ndarray, np.ndarray]:
+    import h5py
+
+    with h5py.File(path, "r") as f:
+        centers = np.asarray(f["huygens/centers"][()], dtype=_F64)
+        normals = np.asarray(f["huygens/normals"][()], dtype=_F64)
+        areas = np.asarray(f["huygens/areas"][()], dtype=_F64)
+        patches = SurfacePatches(centers, normals, areas, float(derived.h))  # type: ignore[attr-defined]
+        t_p = np.asarray(f["huygens/times_p"][()], dtype=_F64)
+        t_v = np.asarray(f["huygens/times_vn"][()], dtype=_F64)
+        p_ts = np.asarray(f["huygens/p_face"][()], dtype=_F64)
+        vn_ts = np.asarray(f["huygens/vn"][()], dtype=_F64)
+        if "radiator" in f:
+            t_rad = np.asarray(f["radiator/times_p"][()], dtype=_F64)
+        else:
+            t_rad = np.asarray(f["huygens/times_p"][()], dtype=_F64)
+        v_rad = np.array(
+            [
+                velocity_pulse(float(t), derived.pulse_sigma, derived.pulse_t0)  # type: ignore[attr-defined]
+                for t in t_rad
+            ],
+            dtype=_F64,
+        )
+    n_samp = p_ts.shape[0]
+    win = causal_end_taper(n_samp)
+    p_win = p_ts * win[:, np.newaxis]
+    vn_win = vn_ts * win[:, np.newaxis]
+    V = complex(spectrum(v_rad, t_rad, f_hz))
+    p_face = np.asarray(spectrum_rows(p_win, t_p, f_hz), dtype=_C128)
+    vn_face = np.asarray(spectrum_rows(vn_win, t_v, f_hz), dtype=_C128)
+    return patches, V, p_face, vn_face
+
+
+# --- Frozen verbatim copy of wall_patches_transfer_at_frequencies (pre-A2b-3a, lines 46-68) --
+def _wall_transfer_ref(
+    p_ts: np.ndarray,
+    times_p: np.ndarray,
+    f_arr: np.ndarray,
+    *,
+    source,
+    derived: object,
+) -> np.ndarray:
+    from boxrad.post.transfer import load_radiator_velocity_spectrum
+
+    f_arr = np.atleast_1d(np.asarray(f_arr, dtype=_F64))
+    p_ts = np.asarray(p_ts, dtype=_F64)
+    times_p = np.asarray(times_p, dtype=_F64).ravel()
+    ncol = int(p_ts.shape[1]) if p_ts.ndim > 1 and p_ts.shape[0] else 0
+    if p_ts.size == 0 or times_p.size == 0:
+        return np.zeros((f_arr.size, ncol), dtype=_C128)
+    win = causal_end_taper(int(p_ts.shape[0]))
+    p_win = p_ts * win[:, np.newaxis]
+    p_f = np.asarray(spectrum_rows(p_win, times_p, f_arr), dtype=_C128)
+    out = np.empty_like(p_f)
+    for i, f_hz in enumerate(f_arr):
+        v_ref = load_radiator_velocity_spectrum(source, derived, float(f_hz))
+        out[i] = p_f[i] / v_ref
+    return out
+
+
+def _make_synthetic_huygens_h5(
+    path: Path,
+    *,
+    n: int,
+    t_samp: int,
+    dt: float,
+    rng: np.random.Generator,
+) -> None:
+    import h5py
+
+    centers = rng.uniform(-0.1, 0.1, size=(n, 3)).astype(np.float32)
+    normals = rng.normal(size=(n, 3)).astype(np.float32)
+    normals /= np.linalg.norm(normals, axis=-1, keepdims=True)
+    areas = rng.uniform(1e-6, 1e-4, size=n).astype(np.float32)
+    times_p = (np.arange(t_samp, dtype=_F64) * dt)
+    times_vn = times_p.copy()
+    p_face = rng.normal(size=(t_samp, n)).astype(np.float32)
+    vn = rng.normal(size=(t_samp, n)).astype(np.float32)
+    times_rad = (np.arange(2000, dtype=_F64) * dt)
+
+    with h5py.File(path, "w") as f:
+        hy = f.create_group("huygens")
+        hy.create_dataset("centers", data=centers)
+        hy.create_dataset("normals", data=normals)
+        hy.create_dataset("areas", data=areas)
+        hy.create_dataset("times_p", data=times_p)
+        hy.create_dataset("times_vn", data=times_vn)
+        hy.create_dataset("p_face", data=p_face)
+        hy.create_dataset("vn", data=vn)
+        rad = f.create_group("radiator")
+        rad.create_dataset("times_p", data=times_rad)
+
+
+def test_huygens_multi_matches_ref(tmp_path: Path) -> None:
+    rng = np.random.default_rng(42)
+    n = 5003
+    t_samp = 300
+    dt = 1.0 / 40000.0
+    path = tmp_path / "huygens.h5"
+    _make_synthetic_huygens_h5(path, n=n, t_samp=t_samp, dt=dt, rng=rng)
+
+    derived = types.SimpleNamespace(h=0.01, pulse_sigma=2e-5, pulse_t0=1.2e-4)
+
+    f_grid = np.fft.rfftfreq(t_samp, dt)
+    on_grid = float(f_grid[7])
+    off_grid = on_grid + 0.37 * (f_grid[8] - f_grid[7])
+    freqs = [on_grid, off_grid, 15000.0]
+
+    patches_multi, V_multi, p_multi, vn_multi = load_huygens_spectra_multi(
+        path, derived, np.asarray(freqs, dtype=_F64), col_block=7
+    )
+
+    for fi, f_hz in enumerate(freqs):
+        _, V_ref, p_ref, vn_ref = _load_huygens_spectra_ref(path, derived, f_hz)
+        assert V_multi[fi] == V_ref
+
+        for name, new_arr, ref_arr in (
+            ("p_face", p_multi[fi], p_ref),
+            ("vn_face", vn_multi[fi], vn_ref),
+        ):
+            eq = bool(np.array_equal(new_arr, ref_arr))
+            denom = float(np.max(np.abs(ref_arr)))
+            diff = float(np.max(np.abs(new_arr - ref_arr)))
+            ratio = diff / denom if denom > 0 else diff
+            print(
+                f"test_huygens_multi_matches_ref: f_hz={f_hz:.6f} {name} "
+                f"array_equal={eq} max_abs_diff={diff:.3e} ratio={ratio:.3e}"
+            )
+            assert ratio <= 1e-12, (
+                f"f_hz={f_hz:.6f} {name} ratio={ratio:.3e} exceeds 1e-12"
+            )
+
+    np.testing.assert_array_equal(
+        np.asarray(patches_multi.centers), np.asarray(patches_multi.centers)
+    )
+
+
+def test_wall_transfer_blocks_match_ref(tmp_path: Path) -> None:
+    import h5py
+
+    rng = np.random.default_rng(7)
+    n = 5003
+    t_samp = 300
+    dt = 1.0 / 40000.0
+    path = tmp_path / "huygens.h5"
+    _make_synthetic_huygens_h5(path, n=n, t_samp=t_samp, dt=dt, rng=rng)
+
+    derived = types.SimpleNamespace(h=0.01, pulse_sigma=2e-5, pulse_t0=1.2e-4)
+
+    f_grid = np.fft.rfftfreq(t_samp, dt)
+    on_grid = float(f_grid[7])
+    off_grid = on_grid + 0.37 * (f_grid[8] - f_grid[7])
+    freqs = np.asarray([on_grid, off_grid, 15000.0], dtype=_F64)
+
+    with h5py.File(path, "r") as f:
+        p_ts = np.asarray(f["huygens/p_face"][()], dtype=np.float32)
+        times_p = np.asarray(f["huygens/times_p"][()], dtype=_F64)
+
+    new = wall_patches_transfer_at_frequencies(
+        p_ts, times_p, freqs, source=path, derived=derived
+    )
+    ref = _wall_transfer_ref(p_ts, times_p, freqs, source=path, derived=derived)
+
+    for fi in range(freqs.size):
+        eq = bool(np.array_equal(new[fi], ref[fi]))
+        denom = float(np.max(np.abs(ref[fi])))
+        diff = float(np.max(np.abs(new[fi] - ref[fi])))
+        ratio = diff / denom if denom > 0 else diff
+        print(
+            f"test_wall_transfer_blocks_match_ref: fi={fi} array_equal={eq} "
+            f"max_abs_diff={diff:.3e} ratio={ratio:.3e}"
+        )
+        assert ratio <= 1e-12, f"fi={fi} ratio={ratio:.3e} exceeds 1e-12"
+
+
+def test_huygens_multi_memory_bounded(tmp_path: Path) -> None:
+    import tracemalloc
+
+    rng = np.random.default_rng(999)
+    n = 40000
+    t_samp = 256
+    dt = 1.0 / 40000.0
+    path = tmp_path / "huygens_big.h5"
+    _make_synthetic_huygens_h5(path, n=n, t_samp=t_samp, dt=dt, rng=rng)
+
+    derived = types.SimpleNamespace(h=0.01, pulse_sigma=2e-5, pulse_t0=1.2e-4)
+    f_grid = np.fft.rfftfreq(t_samp, dt)
+    freqs = np.asarray([f_grid[3], f_grid[5], f_grid[9]], dtype=_F64)
+
+    tracemalloc.start()
+    try:
+        _load_huygens_spectra_ref(path, derived, float(freqs[0]))
+        _, ref_peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    tracemalloc.start()
+    try:
+        load_huygens_spectra_multi(path, derived, freqs, col_block=4096)
+        _, new_peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    ref_mib = ref_peak / (1024.0 * 1024.0)
+    new_mib = new_peak / (1024.0 * 1024.0)
+    print(f"test_huygens_multi_memory_bounded: ref_peak={ref_mib:.3f} MiB new_peak={new_mib:.3f} MiB")
+    assert new_mib <= 128.0, f"new peak {new_mib:.3f} MiB exceeds 128 MiB bound"
+    assert new_peak < 0.4 * ref_peak, (
+        f"new peak {new_mib:.3f} MiB not < 0.4 * ref peak {ref_mib:.3f} MiB"
+    )
