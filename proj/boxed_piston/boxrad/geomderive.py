@@ -20,6 +20,7 @@ from boxrad.config import (
     provisional_geom_cfl,
     pulse_params,
     resolve_decimation,
+    resolve_pickup_order,
     test_source_active,
 )
 from boxrad.geom.geometry import Geometry
@@ -377,6 +378,7 @@ def derive_geom(
     decimation_m, alias_level_db = resolve_decimation(
         cfg, f_max=f_max, sigma=sigma, t0=t0, dt=dt
     )
+    pickup_order, pickup_order_source = resolve_pickup_order(num, cfg.geometry)
 
     x0 = lo_d - pad_lo.astype(_F64) * h
     for a in range(3):
@@ -445,6 +447,8 @@ def derive_geom(
         alias_level_db=alias_level_db,
         test_source_cell_center=test_center,
         test_source_cell_index=test_index,
+        pickup_order_resolved=pickup_order,
+        pickup_order_source=pickup_order_source,
     )
     return derived, gg
 

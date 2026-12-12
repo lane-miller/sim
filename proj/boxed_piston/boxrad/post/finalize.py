@@ -87,6 +87,8 @@ def write_finalize_meta(
     acc.attrs["ppw_realized"] = float(derived.ppw_realized)
     acc.attrs["cfl_safety_resolved"] = float(derived.cfl_safety_resolved)
     acc.attrs["cfl_safety_source"] = str(derived.cfl_safety_source)
+    acc.attrs["pickup_order_resolved"] = int(derived.pickup_order_resolved)
+    acc.attrs["pickup_order_source"] = str(derived.pickup_order_source)
     acc.attrs["cells_across_radiator"] = float(cells_across_radiator(cfg, derived))
     acc.attrs["radiator_D_min_m"] = float(derived.radiator_D_min)
     acc.attrs["h"] = float(derived.h)

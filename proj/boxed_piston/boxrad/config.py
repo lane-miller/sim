@@ -85,6 +85,7 @@ class Numerics:
     decimation_override: int | None = None  # Huygens/box decimation M (validation sweeps)
     cells_across_radiator: int = 10
     cfl_safety: float | None = None
+    pickup_order: int | None = None
     gap_cells: int | None = None
     cpml_cells: int = DEFAULT_CPML_CELLS
     cpml_alpha_factor: float = 1.0
@@ -107,6 +108,15 @@ def _parse_test_motion(raw: Any) -> str:
     if motion not in ("axial", "uniform_normal"):
         raise ValueError("numerics.test_motion must be 'axial' or 'uniform_normal'")
     return motion
+
+
+def _parse_pickup_order(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    order = int(raw)
+    if order not in (1, 2):
+        raise ValueError("numerics.pickup_order must be 1, 2, or null")
+    return order
 
 
 def _parse_test_source(raw: Any) -> TestSource | None:
@@ -137,11 +147,12 @@ def _numerics_from_dict(raw: dict[str, Any]) -> Numerics:
     blob = {
         k: v
         for k, v in raw.items()
-        if k in known and k not in ("test_source", "test_motion")
+        if k in known and k not in ("test_source", "test_motion", "pickup_order")
     }
     test = _parse_test_source(raw.get("test_source")) if "test_source" in raw else None
     tm = _parse_test_motion(raw.get("test_motion")) if "test_motion" in raw else "axial"
-    return Numerics(**blob, test_source=test, test_motion=tm)
+    po = _parse_pickup_order(raw.get("pickup_order")) if "pickup_order" in raw else None
+    return Numerics(**blob, test_source=test, test_motion=tm, pickup_order=po)
 
 
 def test_source_active(cfg: "Config") -> bool:
@@ -198,6 +209,8 @@ class Config:
         num_out = d.get("numerics")
         if num_out is not None and num_out.get("cfl_safety") is None:
             num_out.pop("cfl_safety", None)
+        if num_out is not None and num_out.get("pickup_order") is None:
+            num_out.pop("pickup_order", None)
         extra = d.pop("geometry_sections", None)
         if extra:
             merged: dict[str, Any] = {}
@@ -316,6 +329,8 @@ class Derived:
     cfl_safety_resolved: float = CFL_DEFAULT
     cfl_safety_source: str = "default"
     radiator_D_min: float = float("nan")
+    pickup_order_resolved: int = 1
+    pickup_order_source: str = "default"
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Derived:
@@ -335,6 +350,8 @@ class Derived:
         blob.setdefault("cfl_safety_resolved", CFL_DEFAULT)
         blob.setdefault("cfl_safety_source", "default")
         blob.setdefault("radiator_D_min", float("nan"))
+        blob.setdefault("pickup_order_resolved", 1)
+        blob.setdefault("pickup_order_source", "default")
         return cls(**blob)
 
 
@@ -366,6 +383,15 @@ def resolve_parametric_cfl(num: Numerics, n_cut_cells: int) -> tuple[float, str]
     if n_cut_cells > 0:
         return CFL_CUTCELL, "auto_cutcell"
     return CFL_DEFAULT, "default"
+
+
+def resolve_pickup_order(num: Numerics, geometry: GeometryMode) -> tuple[int, str]:
+    """Resolved radiator-pickup order and source tag."""
+    if num.pickup_order is not None:
+        return int(num.pickup_order), "user"
+    if geometry in ("box", "baffle"):
+        return 1, "default"
+    return 2, "default"
 
 
 CPML_SIDES_ALL = (True, True, True, True, True, True)
@@ -695,6 +721,7 @@ def derive(cfg: Config) -> Derived:
     cell_budget_exceeded = total_cells > num.cell_budget
     cfl, cfl_source = resolve_legacy_cfl(num)
     dt = cfl * h / (c * SQRT3)
+    pickup_order, pickup_order_source = resolve_pickup_order(num, cfg.geometry)
 
     radiator_ic = round(cfg.radiator.x_c / h)
     radiator_jc = round(cfg.radiator.y_c / h)
@@ -759,6 +786,8 @@ def derive(cfg: Config) -> Derived:
         cfl_safety_resolved=cfl,
         cfl_safety_source=cfl_source,
         radiator_D_min=D,
+        pickup_order_resolved=pickup_order,
+        pickup_order_source=pickup_order_source,
     )
 
 

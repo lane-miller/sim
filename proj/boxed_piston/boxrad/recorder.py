@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import warnings
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -509,6 +510,9 @@ class Recorder:
         self._n_huy = self._huygens_idx4.shape[0]
 
         self._rad_p_idx = np.empty(boundary.idx_radiator.size, dtype=np.int64)
+        self._rad_p_idx2 = np.empty(boundary.idx_radiator.size, dtype=np.int64)
+        self._pickup_order = int(derived.pickup_order_resolved)
+        self._pickup_order_source = str(derived.pickup_order_source)
         if boundary.idx_radiator.size:
             vz_shape = (grid.nx, grid.ny, grid.nz + 1)
             ir, jr, kr = np.unravel_index(boundary.idx_radiator, vz_shape)
@@ -516,6 +520,22 @@ class Recorder:
             self._rad_p_idx = np.ravel_multi_index(
                 (ir, jr, np.full_like(ir, kf)), (grid.nx, grid.ny, grid.nz)
             )
+            if self._pickup_order == 2:
+                kf2 = kf + 1
+                in_cpml = kf2 >= grid.nz - grid.cpml
+                if kf2 >= grid.nz or in_cpml:
+                    warnings.warn(
+                        "pickup_order=2 requested but the outward neighbor cell is in the "
+                        "z CPML slab or outside the grid; falling back to order 1",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    self._pickup_order = 1
+                    self._pickup_order_source = "fallback_cpml"
+                else:
+                    self._rad_p_idx2 = np.ravel_multi_index(
+                        (ir, jr, np.full_like(ir, kf2)), (grid.nx, grid.ny, grid.nz)
+                    )
         self._rad_w = boundary.w_radiator.astype(_F64)
         self._rad_w_sum = float(np.sum(self._rad_w)) if self._rad_w.size else 1.0
 
@@ -715,9 +735,15 @@ class Recorder:
             return 0.0
         t_p = self._time_p_after_step(n)
         dvdt = velocity_pulse_derivative(t_p, self.sigma, self.t0)
-        pc = p_flat[self._rad_p_idx].astype(_F64)
-        corr = 0.5 * self.h * self.rho * self._rad_w * dvdt
-        p_face = pc + corr
+        if self._pickup_order == 2:
+            pc = p_flat[self._rad_p_idx].astype(_F64)
+            pc2 = p_flat[self._rad_p_idx2].astype(_F64)
+            corr = (3.0 / 8.0) * self.h * self.rho * self._rad_w * dvdt
+            p_face = (9.0 / 8.0) * pc - (1.0 / 8.0) * pc2 + corr
+        else:
+            pc = p_flat[self._rad_p_idx].astype(_F64)
+            corr = 0.5 * self.h * self.rho * self._rad_w * dvdt
+            p_face = pc + corr
         return float(np.sum(self._rad_w * p_face) / self._rad_w_sum)
 
     def _huygens_p(self, p_flat: np.ndarray) -> np.ndarray:
