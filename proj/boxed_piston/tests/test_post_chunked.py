@@ -609,3 +609,38 @@ def test_prefetch_single_read(box_h5: Path, monkeypatch: pytest.MonkeyPatch) -> 
             pts = result.surface_points(frame="world")
             result.surface_p(pts, freqs)
         assert calls["n"] == 1, f"surface_p triggered another load ({calls['n']} total)"
+
+
+# --- Step A3: extensible trace datasets stored uncompressed -----------------
+
+
+def _assert_extensible_uncompressed(path: Path) -> None:
+    huy_found = False
+    surf_found = False
+    with h5py.File(path, "r") as f:
+
+        def visit(name: str, obj: object) -> None:
+            nonlocal huy_found, surf_found
+            if not isinstance(obj, h5py.Dataset):
+                return
+            if not obj.maxshape or obj.maxshape[0] is not None:
+                return
+            assert obj.compression is None, f"{name}: expected no compression, got {obj.compression}"
+            assert obj.shuffle is False, f"{name}: expected shuffle disabled, got {obj.shuffle}"
+            top = name.split("/")[0]
+            if top == "huygens":
+                huy_found = True
+            elif top in ("surface", "box_surface"):
+                surf_found = True
+
+        f.visititems(visit)
+    assert huy_found, "expected at least one extensible dataset under the Huygens group"
+    assert surf_found, "expected at least one extensible dataset under the surface group"
+
+
+def test_extensible_datasets_uncompressed_box(box_h5: Path) -> None:
+    _assert_extensible_uncompressed(box_h5)
+
+
+def test_extensible_datasets_uncompressed_s4(s4_h5: Path) -> None:
+    _assert_extensible_uncompressed(s4_h5)

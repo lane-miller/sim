@@ -711,7 +711,6 @@ class GeomRecorder:
             maxshape=maxshape,
             dtype=dtype,
             chunks=chunks,
-            compression="gzip",
         )
 
     def _init_datasets(self) -> None:
