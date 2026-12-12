@@ -534,6 +534,7 @@ def kh_far_field(
     k: np.ndarray,
     *,
     image_plane_z: float | None = None,
+    max_elems: int = 1 << 22,
 ) -> np.ndarray:
     """Far-field amplitude A(d) = lim_{r→∞} p(r d)·r·e^{jkr}, shape (F, D).
 
@@ -562,14 +563,22 @@ def kh_far_field(
 
     D = directions.shape[0]
     F = k.shape[0]
-    nd = directions @ n_hat.T  # (D, N)
-    phase = np.exp(1j * k[:, np.newaxis, np.newaxis] * (directions @ y.T))
+    N = y.shape[0]
 
-    integrand = (
-        1j * k[:, np.newaxis, np.newaxis] * p[:, np.newaxis, :] * nd[np.newaxis, :, :]
-        - dpdn[:, np.newaxis, :]
-    )
-    return np.sum(integrand * phase * areas[np.newaxis, np.newaxis, :], axis=-1) / (4.0 * np.pi)
+    out = np.empty((F, D), dtype=_C128)
+    Dc = max(1, max_elems // N)
+    for f_i in range(F):
+        for d0 in range(0, D, Dc):
+            d1 = min(d0 + Dc, D)
+            nd_c = directions[d0:d1] @ n_hat.T
+            phase_c = np.exp(1j * k[f_i] * (directions[d0:d1] @ y.T))
+            integrand_c = (
+                1j * k[f_i] * p[f_i][np.newaxis, :] * nd_c - dpdn[f_i][np.newaxis, :]
+            )
+            out[f_i, d0:d1] = np.sum(
+                integrand_c * phase_c * areas[np.newaxis, :], axis=-1
+            ) / (4.0 * np.pi)
+    return out
 
 
 def far_field_at_radius(

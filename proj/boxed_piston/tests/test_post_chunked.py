@@ -213,3 +213,127 @@ def test_golden_box(box_h5: Path) -> None:
 def test_golden_s4(s4_h5: Path) -> None:
     outputs = _outputs(s4_h5)
     _golden_check(outputs, "s4_")
+
+
+# --- Step A2b-2: chunked kh_far_field vs frozen reference --------------------
+
+from boxrad.post.kirchhoff import (  # noqa: E402
+    SurfacePatches,
+    _C128,
+    _F64,
+    _reflect_normals_z,
+    _reflect_points,
+    kh_far_field,
+)
+
+
+def _kh_far_field_ref(
+    directions: np.ndarray,
+    patches: SurfacePatches,
+    p: np.ndarray,
+    dpdn: np.ndarray,
+    k: np.ndarray,
+    *,
+    image_plane_z: float | None = None,
+) -> np.ndarray:
+    """Frozen verbatim copy of kh_far_field (boxrad/post/kirchhoff.py:529-572, pre-A2b-2)."""
+    directions = np.asarray(directions, dtype=_F64)
+    directions = directions / np.linalg.norm(directions, axis=-1, keepdims=True)
+    p = np.asarray(p, dtype=_C128)
+    dpdn = np.asarray(dpdn, dtype=_C128)
+    k = np.asarray(k, dtype=_F64)
+
+    y = patches.centers
+    n_hat = patches.normals
+    areas = patches.areas
+    if image_plane_z is not None:
+        y_img = _reflect_points(y, float(image_plane_z))
+        n_img = _reflect_normals_z(n_hat, float(image_plane_z))
+        y = np.vstack([y, y_img])
+        n_hat = np.vstack([n_hat, n_img])
+        areas = np.concatenate([areas, areas])
+        p = np.concatenate([p, p], axis=-1)
+        dpdn = np.concatenate([dpdn, dpdn], axis=-1)
+
+    D = directions.shape[0]
+    F = k.shape[0]
+    nd = directions @ n_hat.T  # (D, N)
+    phase = np.exp(1j * k[:, np.newaxis, np.newaxis] * (directions @ y.T))
+
+    integrand = (
+        1j * k[:, np.newaxis, np.newaxis] * p[:, np.newaxis, :] * nd[np.newaxis, :, :]
+        - dpdn[:, np.newaxis, :]
+    )
+    return np.sum(integrand * phase * areas[np.newaxis, np.newaxis, :], axis=-1) / (4.0 * np.pi)
+
+
+def _random_patches(rng: np.random.Generator, n: int) -> SurfacePatches:
+    centers = rng.uniform(-0.1, 0.1, size=(n, 3)).astype(_F64)
+    normals = rng.normal(size=(n, 3)).astype(_F64)
+    normals /= np.linalg.norm(normals, axis=-1, keepdims=True)
+    areas = rng.uniform(1e-6, 1e-4, size=n).astype(_F64)
+    return SurfacePatches(centers=centers, normals=normals, areas=areas, h=0.01)
+
+
+def test_kh_far_field_chunked_matches_ref() -> None:
+    rng = np.random.default_rng(12345)
+    N = 3001
+    D = 97
+    patches = _random_patches(rng, N)
+
+    dirs = rng.normal(size=(D, 3))
+    dirs /= np.linalg.norm(dirs, axis=-1, keepdims=True)
+
+    freqs = np.array([500.0, 5000.0, 20000.0], dtype=_F64)
+    k = 2.0 * np.pi * freqs / 343.0
+
+    p = (rng.normal(size=(3, N)) + 1j * rng.normal(size=(3, N))).astype(_C128)
+    dpdn = (rng.normal(size=(3, N)) + 1j * rng.normal(size=(3, N))).astype(_C128)
+
+    for image_plane_z in (None, -0.15):
+        for max_elems in (1000, 1 << 22):
+            ref = _kh_far_field_ref(dirs, patches, p, dpdn, k, image_plane_z=image_plane_z)
+            new = kh_far_field(
+                dirs, patches, p, dpdn, k, image_plane_z=image_plane_z, max_elems=max_elems
+            )
+            for fi in range(k.shape[0]):
+                eq = bool(np.array_equal(new[fi], ref[fi]))
+                diff = float(np.max(np.abs(new[fi] - ref[fi])))
+                print(
+                    f"image_plane_z={image_plane_z} max_elems={max_elems} fi={fi} "
+                    f"array_equal={eq} max_abs_diff={diff:.3e}"
+                )
+                denom = float(np.max(np.abs(ref[fi])))
+                ratio = diff / denom if denom > 0 else diff
+                assert ratio <= 1e-12, (
+                    f"image_plane_z={image_plane_z} max_elems={max_elems} fi={fi} "
+                    f"ratio={ratio:.3e} exceeds 1e-12"
+                )
+
+
+@pytest.mark.slow
+def test_kh_far_field_memory_bounded() -> None:
+    import tracemalloc
+
+    rng = np.random.default_rng(999)
+    N = 50000
+    D = 400
+    patches = _random_patches(rng, N)
+
+    dirs = rng.normal(size=(D, 3))
+    dirs /= np.linalg.norm(dirs, axis=-1, keepdims=True)
+
+    k = np.array([2.0 * np.pi * 1000.0 / 343.0], dtype=_F64)
+    p = (rng.normal(size=(1, N)) + 1j * rng.normal(size=(1, N))).astype(_C128)
+    dpdn = (rng.normal(size=(1, N)) + 1j * rng.normal(size=(1, N))).astype(_C128)
+
+    tracemalloc.start()
+    try:
+        kh_far_field(dirs, patches, p, dpdn, k, image_plane_z=None, max_elems=1 << 17)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    peak_mib = peak / (1024.0 * 1024.0)
+    print(f"peak traced memory = {peak_mib:.3f} MiB")
+    assert peak_mib <= 32.0, f"peak traced memory {peak_mib:.3f} MiB exceeds 32 MiB bound"
