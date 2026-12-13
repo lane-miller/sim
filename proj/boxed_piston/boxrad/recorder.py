@@ -869,6 +869,8 @@ class Recorder:
                 tail_db=tail_db,
                 f_log=f_log,
                 z_log=z_log,
+                pickup_order_per_radiator=[self._pickup_order],
+                pickup_order_source=self._pickup_order_source,
             )
         self._tail_db = float(tail_db)
         self._closed = True

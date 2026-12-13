@@ -1064,6 +1064,8 @@ class GeomRecorder:
                 tail_db=tail_db,
                 f_log=f_log,
                 z_log=z_log,
+                pickup_order_per_radiator=self.pickup_order_per_radiator,
+                pickup_order_source=self.pickup_order_source_effective,
             )
             write_zrad_row_dataset(f_append["results"], f_log, z_row)
             f_append["meta"].attrs["conventions"] = _WORLD_CONVENTIONS

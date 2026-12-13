@@ -22,8 +22,10 @@ from boxrad.geom.geometry import build_geometry
 from boxrad.geomop import _axis_aligned_normal
 from boxrad.geomrec import GeomRecorder, _order2_neighbors
 from boxrad.geomrun import prepare_geom_run
+from boxrad.post.finalize import write_finalize_meta
 from boxrad.post.reference import z_baffled_circle
 from boxrad.post.zrad import zrad_from_h5
+from boxrad.result import Result
 from boxrad.runner import run
 from boxrad.source import velocity_pulse_derivative
 
@@ -178,6 +180,11 @@ def test_second_order_pickup_reduces_error(tmp_path: Path) -> None:
 
     assert max2 <= 0.5 * max1
 
+    with h5py.File(out2, "r") as f2:
+        acc2 = f2["meta"]["accuracy"]
+        assert list(acc2.attrs["pickup_order_per_radiator"]) == [2]
+        assert int(acc2.attrs["pickup_order_resolved"]) == 2
+
 
 # --- parametric/STEP order-2 pickup tests (A6a-2b-i) --------------------
 
@@ -324,3 +331,95 @@ def test_order2_neighbors_fallback() -> None:
     assert not ok_tilt
     assert reason_tilt == "nonfast"
     assert nb_tilt is None
+
+
+# --- A6a-2b-ii: finalize-meta per-radiator pickup order ------------------
+
+
+def test_finalize_meta_pickup_override(tmp_path: Path) -> None:
+    cfg = _s2_free_coarse(pickup_order=2)
+    run_info = prepare_geom_run(copy.deepcopy(cfg), driven=0)
+    derived = run_info.derived
+
+    def _write(h5_path: Path, **kwargs):
+        with h5py.File(h5_path, "w") as f:
+            f.require_group("meta")
+            write_finalize_meta(
+                f,
+                cfg,
+                derived,
+                tail_db=-60.0,
+                f_log=np.array([100.0, 200.0]),
+                z_log=np.zeros(2, dtype=complex),
+                **kwargs,
+            )
+        with h5py.File(h5_path, "r") as f:
+            return dict(f["meta/accuracy"].attrs)
+
+    p1 = tmp_path / "default.h5"
+    acc_default = _write(p1)
+    assert int(acc_default["pickup_order_resolved"]) == derived.pickup_order_resolved
+    assert str(acc_default["pickup_order_source"]) == derived.pickup_order_source
+    assert np.array_equal(
+        acc_default["pickup_order_per_radiator"], [derived.pickup_order_resolved]
+    )
+
+    p2 = tmp_path / "override1.h5"
+    acc_override1 = _write(
+        p2,
+        pickup_order_per_radiator=[2, 1],
+        pickup_order_source="fallback_neighbor",
+    )
+    assert int(acc_override1["pickup_order_resolved"]) == 1
+    assert str(acc_override1["pickup_order_source"]) == "fallback_neighbor"
+    assert np.array_equal(acc_override1["pickup_order_per_radiator"], [2, 1])
+
+    p3 = tmp_path / "override2.h5"
+    acc_override2 = _write(
+        p3,
+        pickup_order_per_radiator=[1],
+        pickup_order_source="fallback_cpml",
+    )
+    assert int(acc_override2["pickup_order_resolved"]) == 1
+    assert str(acc_override2["pickup_order_source"]) == "fallback_cpml"
+
+
+def test_geom_meta_effective_order_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    t0 = time.monotonic()
+
+    cfg = _s2_free_coarse(pickup_order=None)
+
+    out1 = tmp_path / "run1.h5"
+    run(cfg, out_path=out1, progress=False)
+    r1 = Result(out1)
+    acc1 = r1.accuracy
+    assert acc1["pickup_order_per_radiator"] == [2, 2]
+    assert acc1["pickup_order_resolved"] == 2
+    assert acc1["pickup_order_source"] == "default"
+
+    import boxrad.geomrec as geomrec_mod
+
+    real_order2_neighbors = geomrec_mod._order2_neighbors
+    call_counter = {"n": 0}
+
+    def _patched(*args, **kwargs):
+        call_counter["n"] += 1
+        if call_counter["n"] == 2:
+            return False, "neighbor", None
+        return real_order2_neighbors(*args, **kwargs)
+
+    monkeypatch.setattr(geomrec_mod, "_order2_neighbors", _patched)
+
+    cfg2 = _s2_free_coarse(pickup_order=None)
+    out2 = tmp_path / "run2.h5"
+    with pytest.warns(UserWarning, match="neighbor"):
+        run(cfg2, out_path=out2, progress=False)
+    r2 = Result(out2)
+    acc2 = r2.accuracy
+    assert acc2["pickup_order_per_radiator"] == [2, 1]
+    assert acc2["pickup_order_resolved"] == 1
+    assert acc2["pickup_order_source"] == "fallback_neighbor"
+
+    print(f"test_geom_meta_effective_order_e2e wall time: {time.monotonic() - t0:.2f} s")

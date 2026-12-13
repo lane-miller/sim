@@ -210,12 +210,22 @@ class Result:
     def accuracy(self) -> dict[str, Any]:
         """``/meta/accuracy`` attributes (``ppw_realized``, ``radiator_D_min_m``,
         ``cells_across_radiator``,
-        ``h`` [m], ``notes``); empty dict if the group is missing."""
+        ``h`` [m], ``notes``, ``pickup_order_resolved`` (int), ``pickup_order_source``
+        (str), ``pickup_order_per_radiator`` (list[int])); empty dict if the group
+        is missing."""
         f = self._file()
         if "accuracy" not in f["meta"]:
             return {}
         g = f["meta/accuracy"]
-        return {k: (v.item() if hasattr(v, "item") else v) for k, v in g.attrs.items()}
+        out: dict[str, Any] = {}
+        for k, v in g.attrs.items():
+            if isinstance(v, np.ndarray) and v.ndim > 0:
+                out[k] = v.tolist()
+            elif hasattr(v, "item"):
+                out[k] = v.item()
+            else:
+                out[k] = v
+        return out
 
     @property
     def band(self) -> tuple[float, float]:

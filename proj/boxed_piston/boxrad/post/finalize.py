@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -78,17 +78,32 @@ def write_finalize_meta(
     tail_db: float,
     f_log: np.ndarray,
     z_log: np.ndarray,
+    pickup_order_per_radiator: Sequence[int] | np.ndarray | None = None,
+    pickup_order_source: str | None = None,
 ) -> None:
     """Append-mode write of tail, accuracy, conventions, version, and ``/results/zrad``."""
     meta = file["meta"]
     meta.attrs["tail_db"] = float(tail_db)
 
+    if pickup_order_per_radiator is None or np.asarray(pickup_order_per_radiator).size == 0:
+        per = np.asarray([int(derived.pickup_order_resolved)], dtype=np.int64)
+        resolved = int(derived.pickup_order_resolved)
+    else:
+        per = np.asarray(pickup_order_per_radiator, dtype=np.int64)
+        resolved = int(per.min())
+    source = (
+        str(pickup_order_source)
+        if pickup_order_source is not None
+        else str(derived.pickup_order_source)
+    )
+
     acc = meta.require_group("accuracy")
     acc.attrs["ppw_realized"] = float(derived.ppw_realized)
     acc.attrs["cfl_safety_resolved"] = float(derived.cfl_safety_resolved)
     acc.attrs["cfl_safety_source"] = str(derived.cfl_safety_source)
-    acc.attrs["pickup_order_resolved"] = int(derived.pickup_order_resolved)
-    acc.attrs["pickup_order_source"] = str(derived.pickup_order_source)
+    acc.attrs["pickup_order_resolved"] = resolved
+    acc.attrs["pickup_order_source"] = source
+    acc.attrs["pickup_order_per_radiator"] = per
     acc.attrs["cells_across_radiator"] = float(cells_across_radiator(cfg, derived))
     acc.attrs["radiator_D_min_m"] = float(derived.radiator_D_min)
     acc.attrs["h"] = float(derived.h)
