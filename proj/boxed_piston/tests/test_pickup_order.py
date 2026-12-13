@@ -1,10 +1,12 @@
-"""Second-order radiator pickup option, box/baffle path (step A6a-2a)."""
+"""Second-order radiator pressure pickup: box/baffle (A6a-2a) and parametric/STEP (A6a-2b-i)."""
 
 from __future__ import annotations
 
 import cmath
+import copy
 import json
 import math
+import tempfile
 from pathlib import Path
 
 import h5py
@@ -16,9 +18,14 @@ from boxrad.config import (
     derive,
     resolve_pickup_order,
 )
+from boxrad.geom.geometry import build_geometry
+from boxrad.geomop import _axis_aligned_normal
+from boxrad.geomrec import GeomRecorder, _order2_neighbors
+from boxrad.geomrun import prepare_geom_run
 from boxrad.post.reference import z_baffled_circle
 from boxrad.post.zrad import zrad_from_h5
 from boxrad.runner import run
+from boxrad.source import velocity_pulse_derivative
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIGS = ROOT / "configs"
@@ -170,3 +177,150 @@ def test_second_order_pickup_reduces_error(tmp_path: Path) -> None:
     print(f"max2/max1 = {max2 / max1!r}")
 
     assert max2 <= 0.5 * max1
+
+
+# --- parametric/STEP order-2 pickup tests (A6a-2b-i) --------------------
+
+
+def _s2_free_coarse(*, pickup_order: int | None = None, n_transits: float = 2.0) -> Config:
+    raw = json.loads((SHOWCASE / "s2_bookshelf.json").read_text(encoding="utf-8"))
+    raw.pop("environment", None)
+    raw["numerics"]["h_override"] = 0.01
+    raw["numerics"]["n_transits"] = n_transits
+    if pickup_order is not None:
+        raw["numerics"]["pickup_order"] = pickup_order
+    return Config.from_dict(raw)
+
+
+def test_geom_order2_exact_quadratic() -> None:
+    cfg1 = _s2_free_coarse(pickup_order=1)
+    cfg2 = _s2_free_coarse(pickup_order=2)
+
+    run1 = prepare_geom_run(copy.deepcopy(cfg1), driven=0)
+    run2 = prepare_geom_run(copy.deepcopy(cfg2), driven=0)
+
+    with tempfile.TemporaryDirectory() as td:
+        p1 = Path(td) / "r1.h5"
+        p2 = Path(td) / "r2.h5"
+        rec1 = GeomRecorder(cfg1, run1.derived, run1.gg, run1.geometry, run1.info, p1, driven=0)
+        rec2 = GeomRecorder(cfg2, run2.derived, run2.gg, run2.geometry, run2.info, p2, driven=0)
+        try:
+            _check_order2_quadratic(rec1, rec2, run2, cfg2)
+        finally:
+            rec1._file.close()
+            rec2._file.close()
+
+
+def _check_order2_quadratic(rec1: GeomRecorder, rec2: GeomRecorder, run2, cfg2: Config) -> None:
+    assert np.array_equal(rec2.pickup_order_per_radiator, np.full(rec2._n_radiators, 2))
+
+    geom = build_geometry(cfg2)
+    assert geom is not None
+    for rd in geom.radiators:
+        n_hat = rd.pose.R[:, 2].astype(_F64)
+        n_hat = n_hat / max(float(np.linalg.norm(n_hat)), 1e-30)
+        assert _axis_aligned_normal(n_hat) is not None
+
+    h = float(run2.derived.h)
+    rho = float(cfg2.air.rho)
+    n = 5
+    t_p = rec2._time_p_after_step(n)
+    dvdt = velocity_pulse_derivative(t_p, rec2.sigma, rec2.t0)
+    assert abs(dvdt) > 0.0
+
+    a = 1.0
+    b = 0.4 / h**2
+    nx, ny, nz = run2.gg.nx, run2.gg.ny, run2.gg.nz
+    p_flat = np.zeros(nx * ny * nz, dtype=_F64)
+
+    for ir in range(rec2._n_radiators):
+        cells = rec2._all_p_idx[ir]
+        nb = rec2._all_p_idx2[ir]
+        w_c = rec2._all_w[ir]
+        assert nb is not None
+        for q in range(cells.shape[0]):
+            g_q = -rho * float(w_c[q]) * dvdt if ir == 0 else 0.0
+            own = int(cells[q])
+            neigh = int(nb[q])
+            p_flat[own] = a + g_q * (h / 2.0) + b * (h / 2.0) ** 2
+            p_flat[neigh] = a + g_q * (1.5 * h) + b * (1.5 * h) ** 2
+
+    errs_order2 = []
+    errs_order1 = []
+    for ir in range(rec2._n_radiators):
+        p_avg2 = rec2._radiator_p_avg_one(p_flat, n, ir)
+        p_avg1 = rec1._radiator_p_avg_one(p_flat, n, ir)
+        errs_order2.append(abs(p_avg2 - a))
+        errs_order1.append(abs(p_avg1 - (a + b * h**2 / 4.0)))
+
+    print("pickup_order_per_radiator:", rec2.pickup_order_per_radiator.tolist())
+    print("order-2 p_avg errors:", errs_order2)
+    print("order-1 p_avg errors:", errs_order1)
+
+    for e in errs_order2:
+        assert e <= 1e-9
+    for e in errs_order1:
+        assert e <= 1e-9
+
+
+def test_order2_neighbors_fallback() -> None:
+    cfg = _s2_free_coarse(pickup_order=2)
+    run = prepare_geom_run(copy.deepcopy(cfg), driven=0)
+    fractions = run.info["fractions"]
+    beta_tilde = run.info["beta_tilde"]
+    gg = run.gg
+    h = float(run.derived.h)
+
+    geom = build_geometry(cfg)
+    assert geom is not None
+    ir = 0
+    rd = geom.radiators[ir]
+    n_hat = rd.pose.R[:, 2].astype(_F64)
+    n_hat = n_hat / max(float(np.linalg.norm(n_hat)), 1e-30)
+    cells = fractions.radiator_cell[ir]
+    areas = fractions.radiator_a[ir].astype(_F64)
+    centroids = fractions.radiator_centroid[ir].astype(_F64)
+    w_c = areas / (h * h)
+    d_c = np.empty(cells.shape[0], dtype=_F64)
+    for q, flat in enumerate(cells):
+        ny, nz = gg.ny, gg.nz
+        i = int(flat) // (ny * nz)
+        rem = int(flat) % (ny * nz)
+        j = rem // nz
+        k = rem % nz
+        xc = gg.x0.astype(_F64) + (np.array([i, j, k], dtype=_F64) + 0.5) * h
+        d_c[q] = float(np.dot(xc - centroids[q], n_hat))
+
+    ok, reason, nb = _order2_neighbors(cells, w_c, d_c, n_hat, h, gg, beta_tilde, fractions)
+    assert ok
+    assert reason == ""
+    assert nb is not None
+
+    beta_bad = np.array(beta_tilde, copy=True)
+    first_flat = int(cells[0])
+    ny, nz = gg.ny, gg.nz
+    i = first_flat // (ny * nz)
+    rem = first_flat % (ny * nz)
+    j = rem // nz
+    k = rem % nz
+    axis, s = _axis_aligned_normal(n_hat)
+    sgn = int(round(s))
+    ii, jj, kk = i, j, k
+    if axis == 0:
+        ii += sgn
+    elif axis == 1:
+        jj += sgn
+    else:
+        kk += sgn
+    beta_bad[ii, jj, kk] = 0.5
+    ok_bad, reason_bad, nb_bad = _order2_neighbors(cells, w_c, d_c, n_hat, h, gg, beta_bad, fractions)
+    assert not ok_bad
+    assert reason_bad == "neighbor"
+    assert nb_bad is None
+
+    tilt = np.array([np.sin(np.deg2rad(10.0)), np.cos(np.deg2rad(10.0)), 0.0], dtype=_F64)
+    tilt = tilt / np.linalg.norm(tilt)
+    ok_tilt, reason_tilt, nb_tilt = _order2_neighbors(cells, w_c, d_c, tilt, h, gg, beta_tilde, fractions)
+    assert not ok_tilt
+    assert reason_tilt == "nonfast"
+    assert nb_tilt is None

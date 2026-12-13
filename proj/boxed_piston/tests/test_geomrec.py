@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import tempfile
 from pathlib import Path
 
@@ -198,7 +199,9 @@ def _run_legacy_geom_recorders(
     cpml = make_cpml_state(grid, c09, leg, leg.dt)
     boundary = BoxBoundary.from_grid(grid, leg)
 
-    s3p = _fast_transits(_load_showcase("s3p_c09_parametric.json"), n_transits=0.35)
+    s3p_raw = json.loads(_fast_transits(_load_showcase("s3p_c09_parametric.json"), n_transits=0.35).to_json())
+    s3p_raw["numerics"]["pickup_order"] = 1
+    s3p = Config.from_dict(s3p_raw)
     run = prepare_geom_run(s3p)
     _assert_grid_parity_precondition(leg, run.derived)
 

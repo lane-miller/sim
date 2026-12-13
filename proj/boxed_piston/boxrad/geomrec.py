@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import warnings
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -13,8 +14,9 @@ import numpy as np
 from boxrad.config import Config, Derived, test_source_active
 from boxrad.geom.geometry import Geometry
 from boxrad.geomderive import GeomGrid
+from boxrad.geomop import _axis_aligned_normal
 from boxrad.grid import Fields
-from boxrad.cutcell import wetted_wall_arrays
+from boxrad.cutcell import Fractions, wetted_wall_arrays
 from boxrad.post.finalize import compute_finalize_results, write_finalize_meta
 from boxrad.post.zrow import write_zrad_row_dataset, zrad_row_at_frequencies
 from boxrad.post.kirchhoff import SurfacePatches, huygens_box_patches
@@ -342,6 +344,72 @@ def _wall_surface_points(
     return x_c - proj * n_hat
 
 
+def _order2_neighbors(
+    cells: np.ndarray,
+    w_c: np.ndarray,
+    d_c: np.ndarray,
+    n_hat: np.ndarray,
+    h: float,
+    gg: GeomGrid,
+    beta_tilde: np.ndarray,
+    fractions: Fractions,
+) -> tuple[bool, str, np.ndarray | None]:
+    """Second flat ``p`` index one cell further along the outward normal, if usable.
+
+    Requires an axis-aligned radiator normal, d_c == h/2 on every wetted cell (the
+    v0.2 face-correction geometry), and an interior, fully-open, fully-fluid
+    neighbor cell for every radiator cell (wetted or not).
+    """
+    aligned = _axis_aligned_normal(n_hat)
+    if aligned is None:
+        return False, "nonfast", None
+    axis, s = aligned
+    sgn = int(round(s))
+    nx, ny, nz = gg.nx, gg.ny, gg.nz
+    beta_flat = np.asarray(beta_tilde).reshape(-1)
+    alpha = fractions.alpha
+    slabs = gg.cpml_slabs
+    i0, i1 = slabs.i_inner.lo, slabs.i_inner.hi
+    j0, j1 = slabs.j_inner.lo, slabs.j_inner.hi
+    k0, k1 = slabs.k_inner.lo, slabs.k_inner.hi
+    n = int(cells.shape[0])
+    nb_idx = np.empty(n, dtype=np.int64)
+    for q in range(n):
+        flat = int(cells[q])
+        i = flat // (ny * nz)
+        rem = flat % (ny * nz)
+        j = rem // nz
+        k = rem % nz
+        if float(w_c[q]) > 0.0 and abs(float(d_c[q]) - h / 2.0) > 1e-9 * h:
+            return False, "nonfast", None
+        ii, jj, kk = i, j, k
+        if axis == 0:
+            ii = i + sgn
+        elif axis == 1:
+            jj = j + sgn
+        else:
+            kk = k + sgn
+        if not (0 <= ii < nx and 0 <= jj < ny and 0 <= kk < nz):
+            return False, "neighbor", None
+        if not (i0 <= ii < i1 and j0 <= jj < j1 and k0 <= kk < k1):
+            return False, "neighbor", None
+        nflat = int(np.ravel_multi_index((ii, jj, kk), (nx, ny, nz)))
+        if float(beta_flat[nflat]) < 1.0 - 1e-12:
+            return False, "neighbor", None
+        faces = (
+            alpha[0][ii, jj, kk],
+            alpha[0][ii + 1, jj, kk],
+            alpha[1][ii, jj, kk],
+            alpha[1][ii, jj + 1, kk],
+            alpha[2][ii, jj, kk],
+            alpha[2][ii, jj, kk + 1],
+        )
+        if min(float(f) for f in faces) < 1.0 - 1e-12:
+            return False, "neighbor", None
+        nb_idx[q] = nflat
+    return True, "", nb_idx
+
+
 class GeomRecorder:
     """Incremental HDF5 writer for parametric geometry; call :meth:`sample` after :func:`step_geom`.
 
@@ -458,6 +526,61 @@ class GeomRecorder:
                 xc = _cell_center(gg, int(flat))
                 d_c_i[q] = float(np.dot(xc - centroids_i[q], n_hat_i))
             self._all_d.append(d_c_i)
+
+        req = int(derived.pickup_order_resolved)
+        src = str(derived.pickup_order_source)
+        self._all_p_idx2: list[np.ndarray | None] = []
+        self._all_order: list[int] = []
+        any_neighbor_failure = False
+        any_nonfast_failure = False
+        for ir in range(n_rad):
+            order = 1
+            nb_idx: np.ndarray | None = None
+            if req == 2:
+                ok, reason, nb_idx = _order2_neighbors(
+                    self._all_p_idx[ir],
+                    self._all_w[ir],
+                    self._all_d[ir],
+                    self._all_n_hat[ir],
+                    h,
+                    gg,
+                    beta_tilde,
+                    fractions,
+                )
+                if ok:
+                    order = 2
+                else:
+                    nb_idx = None
+                    if reason == "neighbor":
+                        any_neighbor_failure = True
+                        warnings.warn(
+                            f"pickup_order=2 requested but radiator {ir} failed the "
+                            f"second-order neighbor check (neighbor); falling back to order 1",
+                            UserWarning,
+                            stacklevel=2,
+                        )
+                    else:
+                        any_nonfast_failure = True
+                        if src == "user":
+                            warnings.warn(
+                                f"pickup_order=2 requested but radiator {ir} is not axis-aligned "
+                                "or not on the v0.2 face-correction geometry (nonfast); "
+                                "falling back to order 1",
+                                UserWarning,
+                                stacklevel=2,
+                            )
+            self._all_p_idx2.append(nb_idx)
+            self._all_order.append(order)
+        self.pickup_order_per_radiator = np.asarray(self._all_order, dtype=np.int64)
+        if n_rad and all(o == req for o in self._all_order):
+            self.pickup_order_source_effective = src
+        elif any_neighbor_failure:
+            self.pickup_order_source_effective = "fallback_neighbor"
+        elif any_nonfast_failure:
+            self.pickup_order_source_effective = "fallback_nonfast"
+        else:
+            self.pickup_order_source_effective = src
+
         if not self._test_source_only:
             self._n_hat = self._all_n_hat[driven]
             self._rad_p_idx = self._all_p_idx[driven]
@@ -790,7 +913,16 @@ class GeomRecorder:
         w_c = self._all_w[ir]
         w_sum = self._all_w_sum[ir]
         pc = p_flat[idx].astype(_F64)
-        if ir == self._driven:
+        if self._all_order[ir] == 2:
+            p1 = p_flat[self._all_p_idx2[ir]].astype(_F64)
+            if ir == self._driven:
+                t_p = self._time_p_after_step(n)
+                dvdt = velocity_pulse_derivative(t_p, self.sigma, self.t0)
+                corr = self.rho * self._all_d[ir] * w_c * dvdt
+                p_face = 1.125 * pc - 0.125 * p1 + 0.75 * corr
+            else:
+                p_face = 1.125 * pc - 0.125 * p1
+        elif ir == self._driven:
             t_p = self._time_p_after_step(n)
             dvdt = velocity_pulse_derivative(t_p, self.sigma, self.t0)
             corr = self.rho * self._all_d[ir] * w_c * dvdt
