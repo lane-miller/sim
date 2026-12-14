@@ -175,6 +175,7 @@ radiator-resolution limit on $h$.
 | `cells_across_radiator` | int | — | 10 | Minimum cells across $D_r$: $h \le D_r/$`cells_across_radiator` | — |
 | `h_override` | float or `null` | m | `null` | Fixed grid spacing. Bypasses the `ppw` and radiator rules (used by validation sweeps) | Warning whenever set |
 | `cfl_safety` | float | — | auto | Optional. $\Delta t = s\,h/(c\sqrt3)$ with resolved $s$ (0.99 on box/baffle and on parametric/STEP grids without cut cells; 0.7 when the grid has cut cells; a user value always wins) | ≤ 1 (3-D CFL limit) |
+| `pickup_order` | int or `null` | — | auto | Optional. Radiator pressure pickup. 1 = linear cell-center→face extrapolation, z error ≈ $(kh)^2/8$ (≈ 0.035 at ppw 12); 2 = quadratic with the face-slope condition, ≈ 4× smaller at ppw 12 (design §4.3). Resolved: user value wins, else 1 on box/baffle and 2 on parametric/STEP | 1 or 2. Order 2 falls back to 1 per radiator (with a warning) where its criterion fails; the effective order is in `Result.accuracy["pickup_order_resolved"/"pickup_order_source"/"pickup_order_per_radiator"]` |
 | `gap_cells` | int or `null` | cells | `null` → 10 | Air cells between the box (or radiator bounding box) and the CPML | ≥ 5, because the Huygens surface at 3 cells needs 2 more (error otherwise); < 10 gives a warning |
 | `cpml_cells` | int | cells | 16 | CPML thickness | < 16 gives a warning |
 | `cpml_alpha_factor` | float | — | 1.0 | CPML frequency shift $\alpha = $ factor$\cdot\pi f_\mathrm{min}$ (1/s) | Keep small; brief: ≥ 100 degrades low-frequency Re z |

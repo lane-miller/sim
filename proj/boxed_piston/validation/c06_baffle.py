@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import sys
@@ -59,6 +60,39 @@ _J1_ZEROS = (
     16.4706300509,
     19.6158585105,
 )
+
+
+def pickup_theory_err(
+    f: np.ndarray, h: float, c: float, cfl: float, order: int
+) -> np.ndarray:
+    """|z_n - 1| from the 1-D Yee model, for pickup order ``n`` (1 or 2).
+
+    dt = cfl*h/(c*sqrt(3))
+    w = 2*pi*f
+    kt = (2/h)*arcsin((h/(c*dt))*sin(w*dt/2))      (exact 1-D Yee dispersion)
+    theta = kt*h/2
+    kappa = (w/c)*h/2
+
+    order 1: z = exp(-1j*theta) + 1j*kappa
+    order 2: z = 9/8*exp(-1j*theta) - 1/8*exp(-3j*theta) + 0.75j*kappa
+    """
+    f = np.asarray(f, dtype=np.float64)
+    dt = cfl * h / (c * math.sqrt(3.0))
+    w = 2.0 * np.pi * f
+    kt = (2.0 / h) * np.arcsin((h / (c * dt)) * np.sin(w * dt / 2.0))
+    theta = kt * h / 2.0
+    kappa = (w / c) * h / 2.0
+    if order == 1:
+        z = np.exp(-1j * theta) + 1j * kappa
+    elif order == 2:
+        z = (
+            9.0 / 8.0 * np.exp(-1j * theta)
+            - 1.0 / 8.0 * np.exp(-3j * theta)
+            + 0.75j * kappa
+        )
+    else:
+        raise ValueError(f"pickup order must be 1 or 2, got {order!r}")
+    return np.abs(z - 1.0)
 
 
 def _geometry(cfg: Config, d: object) -> tuple[float, float]:
@@ -122,13 +156,18 @@ def maybe_plot_z(
     path: Path,
     *,
     a: float,
+    freqs: np.ndarray | None = None,
+    err_meas: dict[int, np.ndarray] | None = None,
+    err_theory: dict[int, np.ndarray] | None = None,
 ) -> None:
     try:
         import matplotlib.pyplot as plt
     except ImportError:
         return
     m = np.isfinite(ka) & np.isfinite(z.real)
-    fig, (ax1, ax2) = plt.subplots(2, 1, sharex=True, figsize=(7, 6), layout="tight")
+    fig, (ax1, ax2, ax3) = plt.subplots(
+        3, 1, sharex=True, figsize=(7, 8.5), layout="tight"
+    )
     ax1.plot(ka[m], np.real(z[m]), "b.", ms=3, label="Re z FDTD")
     ax1.plot(ka[m], np.real(z_ref[m]), "k--", lw=1, label="Re z ref")
     ax2.plot(ka[m], np.imag(z[m]), "r.", ms=3, label="Im z FDTD")
@@ -138,6 +177,34 @@ def maybe_plot_z(
     ax2.set_ylabel("Im z")
     ax1.legend(fontsize=8)
     ax2.legend(fontsize=8)
+    if freqs is not None:
+        colors = {1: "tab:blue", 2: "tab:orange"}
+        if err_meas is not None:
+            for order, e in sorted(err_meas.items()):
+                mm = np.isfinite(ka) & np.isfinite(e)
+                ax3.plot(
+                    ka[mm],
+                    e[mm],
+                    "-",
+                    color=colors.get(order, "tab:gray"),
+                    label=f"meas o{order}",
+                )
+        if err_theory is not None:
+            for order, e in sorted(err_theory.items()):
+                mm = np.isfinite(ka) & np.isfinite(e)
+                ax3.plot(
+                    ka[mm],
+                    e[mm],
+                    "--",
+                    color=colors.get(order, "tab:gray"),
+                    label=f"theory o{order}",
+                )
+        ax3.axhline(_G2_TOL, color="k", lw=0.8, ls=":")
+        ax3.set_yscale("log")
+        ax3.set_ylim(bottom=1e-5)
+        ax3.set_xlabel(r"$ka$")
+        ax3.set_ylabel(r"$|z-z_{ref}|$")
+        ax3.legend(fontsize=8)
     fig.suptitle(f"C6-baffle  a={a:.4g} m")
     fig.savefig(path, dpi=150)
     plt.close(fig)
@@ -189,6 +256,15 @@ def main(argv: list[str] | None = None) -> int:
         default=[1.0, 3.0, 5.0],
         help="ka targets for G3 far-field/directivity checks",
     )
+    parser.add_argument(
+        "--orders",
+        nargs="+",
+        type=int,
+        choices=[1, 2],
+        default=None,
+        help="Extra pickup orders to measure and report alongside the config's "
+        "resolved order (report only; does not affect gating)",
+    )
     args = parser.parse_args(argv)
     with vc.keep_awake("c06_baffle"):
         return _c06_body(args)
@@ -237,6 +313,27 @@ def _c06_body(args: argparse.Namespace) -> int:
         err = np.abs(z - z_ref)
         band = (freqs >= cfg.band.f_min) & (freqs <= d.f_max)
         fit = _fit_low_ka(freqs, z, ka)
+
+        gate_order = d.pickup_order_resolved
+        gate_source = d.pickup_order_source
+        cfl = d.cfl_safety_resolved
+        meas_err: dict[int, np.ndarray] = {gate_order: err}
+        extra_orders = sorted({o for o in (args.orders or []) if o != gate_order})
+        cfg_dict_src = json.loads(args.config.read_text(encoding="utf-8"))
+        for order in extra_orders:
+            cfg_dict_o = copy.deepcopy(cfg_dict_src)
+            cfg_dict_o.setdefault("numerics", {})["pickup_order"] = order
+            cfg_o = Config.from_dict(cfg_dict_o, source_dir=args.config.parent)
+            h5_o = wd / f"c06_baffle_order{order}.h5"
+            timer.banner("c06", f"pickup order {order} (report)")
+            timer.begin(f"c06-o{order}")
+            run(cfg_o, out_path=h5_o, progress=True, ram_limit_bytes=ram_limit)
+            timer.end(f"c06-o{order}")
+            freqs_o, z_o = zrad_from_h5(h5_o, df_hz=2.0)
+            assert np.array_equal(freqs_o, freqs), f"order {order} freq grid differs"
+            meas_err[order] = np.abs(z_o - z_ref)
+            if not args.keep_h5:
+                h5_o.unlink(missing_ok=True)
         g1_ref = S / (2.0 * math.pi)
         g1_signed = fit["A"] / g1_ref - 1.0
         g1_pass = abs(g1_signed) <= _G1_TOL
@@ -474,6 +571,59 @@ def _c06_body(args: argparse.Namespace) -> int:
         f"max |z−z_ref|={float(np.max(err[band])):.4f} (tol ≤{_G2_TOL}); "
         f"largest ka with |z−z_ref|≤{_G2_TIGHT}: ka={ka_tight:.3g}",
     )
+
+    err_th: dict[int, np.ndarray] = {}
+    for n in (1, 2):
+        err_th[n] = np.full(freqs.shape, np.nan)
+        err_th[n][band] = pickup_theory_err(freqs[band], d.h, c, cfl, n) * np.abs(
+            z_ref[band]
+        )
+    band_idx = np.flatnonzero(band)
+    orders_measured = sorted(meas_err.keys())
+    ppw = c / (freqs * d.h)
+    pickup_rows: list[dict[str, Any]] = []
+
+    def _row_at(idx: int) -> dict[str, Any]:
+        row: dict[str, Any] = {
+            "ka": float(ka[idx]),
+            "f_hz": float(freqs[idx]),
+            "ppw": float(ppw[idx]),
+            "theory_o1": float(err_th[1][idx]),
+            "theory_o2": float(err_th[2][idx]),
+        }
+        for order in orders_measured:
+            row[f"meas_o{order}"] = float(meas_err[order][idx])
+        return row
+
+    for ka_tgt in args.ka:
+        f_hz_tgt = ka_tgt * c / (math.pi * cfg.radiator.dims[0])
+        idx = int(band_idx[np.argmin(np.abs(freqs[band_idx] - f_hz_tgt))])
+        pickup_rows.append(_row_at(idx))
+    idx_fmax = int(band_idx[np.argmin(np.abs(freqs[band_idx] - d.f_max))])
+    pickup_rows.append(_row_at(idx_fmax))
+
+    band_max_row: dict[str, Any] = {
+        "ka": float(np.max(ka[band])),
+        "f_hz": float(np.max(freqs[band])),
+        "ppw": float(np.min(ppw[band])),
+        "theory_o1": float(np.max(err_th[1][band])),
+        "theory_o2": float(np.max(err_th[2][band])),
+    }
+    for order in orders_measured:
+        band_max_row[f"meas_o{order}"] = float(np.max(meas_err[order][band]))
+
+    meas_cols = [f"meas_o{order}" for order in orders_measured]
+    print("\n  Pickup error (report)")
+    print(
+        f"    band f={cfg.band.f_min:.4g}..{d.f_max:.4g} Hz  h={d.h:.4g} m  "
+        f"cfl={cfl:.4g}  gate order={gate_order} ({gate_source})"
+    )
+    header_cols = ["ka", "f_hz", "ppw", "theory_o1", "theory_o2"] + meas_cols
+    print("    " + "".join(f"{col:>12}" for col in header_cols))
+    for row in pickup_rows:
+        print("    " + "".join(f"{row[col]:>12.4g}" for col in header_cols))
+    print("    " + "".join(f"{band_max_row[col]:>12.4g}" for col in header_cols) + "  (band max)")
+
     for key in sorted(g3.keys()):
         v = g3[key]
         ok_xfer = abs(v["db_err"]) <= _G3_DB and v["phase_err_deg"] <= _G3_PHASE_DEG
@@ -517,7 +667,16 @@ def _c06_body(args: argparse.Namespace) -> int:
 
     png_z = None if args.no_plot else args.out / f"{args.config.stem}.png"
     if png_z is not None:
-        maybe_plot_z(ka, z, z_ref, png_z, a=a)
+        maybe_plot_z(
+            ka,
+            z,
+            z_ref,
+            png_z,
+            a=a,
+            freqs=freqs,
+            err_meas={o: np.where(band, e, np.nan) for o, e in meas_err.items()},
+            err_theory=err_th,
+        )
 
     payload: dict[str, Any] = {
         "config": str(args.config),
@@ -536,6 +695,21 @@ def _c06_body(args: argparse.Namespace) -> int:
             "ka_tight": ka_tight,
             "g3": g3,
             "g3_probe": g3_probe,
+        },
+        "pickup": {
+            "gate_order": gate_order,
+            "gate_source": gate_source,
+            "cfl": cfl,
+            "orders_measured": orders_measured,
+            "rows": pickup_rows,
+            "band_max": {
+                "theory_o1": band_max_row["theory_o1"],
+                "theory_o2": band_max_row["theory_o2"],
+                **{
+                    f"meas_o{order}": band_max_row[f"meas_o{order}"]
+                    for order in orders_measured
+                },
+            },
         },
         "pass": gate,
         "g3_pass": g3_pass,
