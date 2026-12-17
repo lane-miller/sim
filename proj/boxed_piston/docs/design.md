@@ -423,6 +423,7 @@ C1–C11 (v0.2) stay green unchanged. Numbers and plots: `docs/validation.md`.
 | C12a″ (report) | s3p (C9 box, parametric) | Legacy C9 | Report | z 1.6e-7 |
 | **C12(b)** STEP | STEP c09 | s3p | ≤ 1e-9 relative | Pass |
 | **C13a** sphere, point source | a = 50 mm, source 50 mm off surface; cfl 0.7 | Analytic series, scattering ratio vs a free-field run | Probes and far field ≤ 0.1 dB / 1° at n = 9 (ppw ≈ 20 at 3 kHz) | Pass |
+| **C13a-20k** sphere, point source, full band | As C13a; n = 36 (ppw 12.3 at 20 kHz), auto cfl 0.7, free run matched; P0 dropped | Analytic series; exact Yee dispersion (free tier) | Ratio ≤ 0.1 dB / 1° to 6 kHz; level ≤ 1.0 dB to 20 kHz; free-field phase vs Yee ≤ 0.5° | Pass |
 | **C13b** cap on sphere | a = 0.1 m, θ₀ = 15°, `uniform_normal` | Morse & Ingard cap | FDTD: e_z ≤ 1%, far field ≤ 0.2 dB / 1° at h = 2.5 mm. BEM: field ≤ 0.1 dB / 1°, e_z ≤ 1% with a refinement trend | Pass |
 | **C14** cylinder end-piston | d 0.10 × L 0.50, piston d 0.098 | BEM; L–S report-only | e_z ≤ 2%, C9 field; end correction $|\delta_F-\delta_B|/\delta_B\le2\%$ | Accepted; exception: on-axis 0.115 dB at 2 kHz |
 | **C15** BEM on CAD | c09_dome (STEP, axial) | BEM | e_z ≤ 2%, C9 field | Pass |

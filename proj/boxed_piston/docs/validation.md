@@ -107,6 +107,28 @@ With the measured $\delta_{eq}$ and no fitting, this reproduced 85–100 % of th
 
 This set the rule cfl 0.7 on cut-cell grids (design §3.4).
 
+## C13a-20k Sphere, point source to 20 kHz
+
+Command: `python proj/boxed_piston/showcase/step10b2_c13a_c16.py --f-max 20000 --n 36` (≈ 13 min on the M1; reuses existing h5). Outputs `outputs/step10b2/c13a_f20k_n36.{json,png}`.
+
+Setup as C13a with n = 36 (h = 1.389 mm, ppw 12.3 at 20 kHz). Sphere grid at auto cfl 0.7; the free run is forced to the same cfl (auto would give 0.99 on a cut-free grid, and the ratio needs equal dt). Probe P0 is dropped: `gap_cells` is one value for all sides, and P0 would make the free domain 400³. Cells: 18.9 M (sphere), 22.7 M (free); stepping 347 s + 386 s.
+
+Three tiers: analytic series; exact Yee dispersion; FDTD.
+
+| Gate | Criterion | Measured |
+|---|---|---|
+| G1 ratio vs exact, f ≤ 6 kHz | ≤ 0.1 dB / 1° | 0.038 dB (far +z, 6 kHz) / 0.39° (far −z, 6 kHz) |
+| G2 ratio level vs exact, 0.3–20 kHz | ≤ 1.0 dB | 0.74 dB (far −z, 20 kHz) |
+| G3 free-field phase vs Yee along each probe direction, 0.3–20 kHz | ≤ 0.5° | 0.20° (P2, 20 kHz) |
+
+Pass.
+
+Report only (20 kHz): ratio phase worst 10.6° (P4) on probes and 21.1° (far −z) in the far field. Free-field level +0.23 dB at P1/P3 (equivalent oblique directions), −0.015 dB on axis: single-cell source anisotropy, cancels in the ratio.
+
+Finding: the ratio cancels dispersion only for paths with the same direction. The free-field FDTD phase follows $-\varepsilon(\mathbf u)\,kL$, with $\varepsilon(\mathbf u)=\tilde k/k-1$ from the exact Yee relation
+$$\frac{\sin^2(\omega\Delta t/2)}{(c\,\Delta t)^2}=\sum_i\frac{\sin^2(\tilde k\,u_i h/2)}{h^2},$$
+to 0.2° at 20 kHz (P4: −32.46° vs −32.52°). Creeping paths into the shadow run obliquely (ε ≈ 0.5% vs 0.93% on axis), so the shadow ratio leads (P4 +10.6°). The far-field ratio also carries the sphere run's ≈ 0.19 m path inside its Huygens box; the free run's box hugs the source. These errors scale as f³. Front and side entries follow the axis-ε shift $R_{\text{FDTD}}(f)\approx R\big(f(1+\varepsilon)\big)$ (far +z 0.016 dB / 0.7°, P2 0.015 dB / 0.2°). Levels hold to 0.74 dB across the band; shadow and absolute phase above ≈ 6 kHz are a documented limit, as in design §3.1.
+
 ---
 
 ## C13b Cap on a sphere

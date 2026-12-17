@@ -14,6 +14,7 @@ from typing import Any
 import h5py
 import matplotlib.pyplot as plt
 import numpy as np
+from scipy.optimize import brentq
 
 _PKG = Path(__file__).resolve().parents[1]
 _OUT = _PKG / "outputs" / "step10b2"
@@ -34,6 +35,18 @@ _F64 = np.float64
 _NS = (6, 9, 12, 18)
 _FREQS_C13A = (300.0, 500.0, 800.0, 1000.0, 1500.0, 2000.0, 2500.0, 3000.0)
 _FREQS_C16 = (500.0, 1000.0, 2000.0, 3000.0)
+_FREQS_EXT_EXTRA = (
+    4000.0,
+    5000.0,
+    6000.0,
+    8000.0,
+    10000.0,
+    12000.0,
+    14000.0,
+    16000.0,
+    18000.0,
+    20000.0,
+)
 _FAR_R = 2.0
 _FAR_DIRS = (
     ("+z", np.array([0.0, 0.0, 1.0])),
@@ -49,7 +62,15 @@ _GATE_C13A_DB = 0.1
 _GATE_C13A_DEG = 1.0
 _GATE_C16_P = 1.5
 _GATE_SHIFT = 0.003
+_EXT_G1_FMAX = 6000.0
+_EXT_G1_DB = 0.1
+_EXT_G1_DEG = 1.0
+_EXT_G2_DB = 1.0
+_EXT_G3_DEG = 0.5
 _CELL_ABORT = 15_000_000
+_CELL_ABORT_EXT = 25_000_000
+# free run gap is scalar; P0 at 0.25 m from the source would force a 400^3 domain
+_EXT_DROP_PROBES = (0,)
 _CFL_SWEEP_VALUES = (0.7, 0.5)
 _CFL_SWEEP_REPORT = (0.99, *_CFL_SWEEP_VALUES)
 
@@ -109,12 +130,23 @@ def _build_cfg(
     sphere: bool,
     center: np.ndarray | None = None,
     cfl_safety: float | None = None,
+    cfl_auto: bool = False,
+    f_max: float | None = None,
+    extended: bool = False,
 ) -> Config:
     raw = _load_base()
     h = 0.05 / n
     raw["numerics"]["h_override"] = h
-    if cfl_safety is not None:
+    if cfl_auto:
+        raw["numerics"].pop("cfl_safety", None)
+    elif cfl_safety is not None:
         raw["numerics"]["cfl_safety"] = float(cfl_safety)
+    if f_max is not None:
+        raw["band"]["f_max"] = float(f_max)
+    if extended:
+        raw["output"]["probes"] = [
+            p for i, p in enumerate(raw["output"]["probes"]) if i not in _EXT_DROP_PROBES
+        ]
     if not sphere:
         raw["parts"] = []
     elif center is not None:
@@ -303,6 +335,86 @@ def _prepare_cfl_sweep_runs() -> tuple[list[dict[str, Any]], list[tuple[str, Con
     return rows, run_specs
 
 
+def _yee_phase_eps(f_hz: float, h: float, cfl: float, c: float) -> float:
+    """3-D Yee phase-velocity error along +x: kt/k - 1."""
+    w = 2.0 * math.pi * f_hz
+    dt = cfl * h / (c * math.sqrt(3.0))
+    rhs = (math.sin(w * dt / 2.0) / (c * dt)) ** 2
+    k = w / c
+
+    def g(kt: float) -> float:
+        return (math.sin(kt * h / 2.0) / h) ** 2 - rhs
+
+    kt = brentq(g, 0.5 * k, 2.0 * k)
+    return float(kt / k - 1.0)
+
+
+def _yee_phase_eps_dir(f_hz: float, h: float, cfl: float, c: float, u: np.ndarray) -> float:
+    """Generalized Yee phase-velocity error along direction u: kt/k - 1."""
+    w = 2.0 * math.pi * f_hz
+    dt = cfl * h / (c * math.sqrt(3.0))
+    rhs = (math.sin(w * dt / 2.0) / (c * dt)) ** 2
+    k = w / c
+
+    def g(kt: float) -> float:
+        s = 0.0
+        for ui in u:
+            s += (math.sin(kt * float(ui) * h / 2.0) / h) ** 2
+        return s - rhs
+
+    kt = brentq(g, 0.5 * k, 2.0 * k)
+    return float(kt / k - 1.0)
+
+
+def _free_tier_block(
+    free_h5: Path,
+    freqs: tuple[float, ...],
+    src: np.ndarray,
+    rho: float,
+    c: float,
+    h_run: float,
+    cfl_run: float,
+    *,
+    drop_probes: tuple[int, ...] = (),
+) -> dict[str, Any]:
+    probes = _probes()
+    kept = [i for i in range(len(probes)) if i not in drop_probes]
+    rows: list[dict[str, Any]] = []
+    for f_hz in freqs:
+        k = 2.0 * math.pi * f_hz / c
+        row: dict[str, Any] = {"f_hz": f_hz, "entries": []}
+        for qi in kept:
+            pt = probes[qi]
+            col = kept.index(qi)
+            h_f = _h_fd(free_h5, f_hz, col, None)
+            p_free_an = _h_an(pt, f_hz, src, rho, c, _CENTER, sphere=False)
+            db, deg = h_transfer_err(p_free_an, h_f)
+            diff = pt - src
+            L = float(np.linalg.norm(diff))
+            u_vec = diff / L
+            eps_u = _yee_phase_eps_dir(f_hz, h_run, cfl_run, c, u_vec)
+            pred_deg = float(np.degrees(-eps_u * k * L))
+            resid_deg = deg - pred_deg
+            row["entries"].append(
+                {
+                    "probe": qi,
+                    "L": L,
+                    "eps_u": eps_u,
+                    "db": db,
+                    "deg": deg,
+                    "pred_deg": pred_deg,
+                    "resid_deg": resid_deg,
+                }
+            )
+        rows.append(row)
+    return {"freqs_hz": list(freqs), "entries": rows}
+
+
+def _ext_freqs(f_max: float) -> tuple[float, ...]:
+    freqs = sorted({*_FREQS_C13A, *_FREQS_EXT_EXTRA})
+    return tuple(f for f in freqs if f <= f_max)
+
+
 def _collect_ratio_block(
     sphere_h5: Path,
     free_h5: Path,
@@ -313,27 +425,61 @@ def _collect_ratio_block(
     src: np.ndarray,
     *,
     include_abs_solo: bool,
+    theory_hc: tuple[float, float] | None = None,
+    drop_probes: tuple[int, ...] = (),
 ) -> dict[str, Any]:
     probes = _probes()
+    kept = [i for i in range(len(probes)) if i not in drop_probes]
+    for h5_path in (sphere_h5, free_h5):
+        with h5py.File(h5_path, "r") as f:
+            n_cols = np.asarray(f["probes/p"][()], dtype=_F64).shape[-1]
+        if n_cols != len(kept):
+            raise ValueError(
+                f"{h5_path}: probe column count {n_cols} != expected {len(kept)} (kept={kept})"
+            )
     out: dict[str, Any] = {"freqs_hz": list(freqs), "probes": [], "far_field": []}
     if include_abs_solo:
         out["solo_sphere"] = []
     for f_hz in freqs:
+        eps = None
+        f_theory = None
+        if theory_hc is not None:
+            h_run, cfl_run = theory_hc
+            eps = _yee_phase_eps(f_hz, h_run, cfl_run, c)
+            f_theory = f_hz * (1.0 + eps)
         row_p: dict[str, Any] = {"f_hz": f_hz, "entries": []}
         row_ff: dict[str, Any] = {"f_hz": f_hz, "entries": []}
         row_solo: dict[str, Any] | None = {"f_hz": f_hz, "entries": []} if include_abs_solo else None
         for qi, pt in enumerate(probes):
-            h_s = _h_fd(sphere_h5, f_hz, qi, None)
-            h_f = _h_fd(free_h5, f_hz, qi, None)
+            if qi in drop_probes:
+                continue
+            col = kept.index(qi)
+            h_s = _h_fd(sphere_h5, f_hz, col, None)
+            h_f = _h_fd(free_h5, f_hz, col, None)
             R_fd = h_s / h_f
             p_s = _h_an(pt, f_hz, src, rho, c, center, sphere=True)
             p_f = _h_an(pt, f_hz, src, rho, c, center, sphere=False)
             R_an = p_s / p_f
             db, deg = _ratio_db_deg(R_fd, R_an)
             ran_db = 20.0 * math.log10(max(abs(R_an), 1e-30))
-            row_p["entries"].append(
-                {"probe": qi, "db": db, "deg": deg, "ran_db": ran_db, "err_cplx": complex(R_fd / R_an - 1.0)}
-            )
+            entry = {
+                "probe": qi,
+                "db": db,
+                "deg": deg,
+                "ran_db": ran_db,
+                "err_cplx": complex(R_fd / R_an - 1.0),
+            }
+            if f_theory is not None:
+                p_s_t = _h_an(pt, f_theory, src, rho, c, center, sphere=True)
+                p_f_t = _h_an(pt, f_theory, src, rho, c, center, sphere=False)
+                R_an_t = p_s_t / p_f_t
+                theory_db, theory_deg = h_transfer_err(R_an, R_an_t)
+                vs_db, vs_deg = h_transfer_err(R_an_t, R_fd)
+                entry["theory_db"] = theory_db
+                entry["theory_deg"] = theory_deg
+                entry["vs_theory_db"] = vs_db
+                entry["vs_theory_deg"] = vs_deg
+            row_p["entries"].append(entry)
             if row_solo is not None:
                 db_s, deg_s = h_transfer_err(p_s, h_s)
                 row_solo["entries"].append({"probe": qi, "db": db_s, "deg": deg_s})
@@ -347,7 +493,18 @@ def _collect_ratio_block(
             p_f = _h_an(pt, f_hz, src, rho, c, center, sphere=False)
             R_an = p_s / p_f
             db, deg = _ratio_db_deg(R_fd, R_an)
-            row_ff["entries"].append({"dir": dname, "db": db, "deg": deg})
+            entry_ff = {"dir": dname, "db": db, "deg": deg}
+            if f_theory is not None:
+                p_s_t = _h_an(pt, f_theory, src, rho, c, center, sphere=True)
+                p_f_t = _h_an(pt, f_theory, src, rho, c, center, sphere=False)
+                R_an_t = p_s_t / p_f_t
+                theory_db, theory_deg = h_transfer_err(R_an, R_an_t)
+                vs_db, vs_deg = h_transfer_err(R_an_t, R_fd)
+                entry_ff["theory_db"] = theory_db
+                entry_ff["theory_deg"] = theory_deg
+                entry_ff["vs_theory_db"] = vs_db
+                entry_ff["vs_theory_deg"] = vs_deg
+            row_ff["entries"].append(entry_ff)
             print(f"  f={f_hz:.0f} far {dname} ratio dB {db:+.4f} deg {deg:+.2f}")
         out["probes"].append(row_p)
         out["far_field"].append(row_ff)
@@ -740,6 +897,295 @@ def _cfl_sweep_report(
     return {"entries": entries}
 
 
+def _ext_pair_cfg(
+    n: int, f_max: float | None, cfl_override: float | None
+) -> tuple[Config, Config, float, float]:
+    """Build (sphere_cfg, free_cfg, h, cfl_resolved) for one n in --f-max/--n mode."""
+    if f_max is not None and cfl_override is None:
+        sphere_cfg = _build_cfg(n=n, sphere=True, cfl_auto=True, f_max=f_max, extended=True)
+        est_s = dry_run_geom(sphere_cfg)
+        cfl_resolved = float(est_s["cfl_safety_resolved"])
+        print(
+            f"  n={n}: sphere cfl_safety auto -> {cfl_resolved:.6g} "
+            f"(source={est_s['cfl_safety_source']}); free cfl_safety matched to {cfl_resolved:.6g}"
+        )
+        free_cfg = _build_cfg(n=n, sphere=False, cfl_safety=cfl_resolved, f_max=f_max, extended=True)
+        return sphere_cfg, free_cfg, float(est_s["h"]), cfl_resolved
+    sphere_cfg = _build_cfg(n=n, sphere=True, cfl_safety=cfl_override, f_max=f_max, extended=True)
+    free_cfg = _build_cfg(n=n, sphere=False, cfl_safety=cfl_override, f_max=f_max, extended=True)
+    est_s = dry_run_geom(sphere_cfg)
+    return sphere_cfg, free_cfg, float(est_s["h"]), float(est_s["cfl_safety_resolved"])
+
+
+def _ext_preflight_row(tag: str, cfg: Config) -> dict[str, Any]:
+    est = dry_run_geom(cfg)
+    shape = tuple(int(x) for x in est["grid_shape"])
+    ncell = int(np.prod(shape))
+    row = {
+        "tag": tag,
+        "h_m": float(est["h"]),
+        "cfl_safety_resolved": float(est["cfl_safety_resolved"]),
+        "cfl_safety_source": str(est["cfl_safety_source"]),
+        "cells": ncell,
+        "grid_shape": shape,
+        "n_steps": int(est["n_steps"]),
+        "wall_time_s_est": float(est.get("wall_time_s_est", float("nan"))),
+        "output_bytes_est": int(est.get("output_bytes_est", 0)),
+        "cell_abort": ncell > _CELL_ABORT_EXT,
+    }
+    print(
+        f"preflight {tag}  h={row['h_m']:.6g} m  "
+        f"cfl_safety_resolved={row['cfl_safety_resolved']:.6g} (source={row['cfl_safety_source']})  "
+        f"cells={ncell}  n_steps={row['n_steps']}  "
+        f"wall_est={row['wall_time_s_est']:.1f}s  bytes_est={row['output_bytes_est']}"
+        + ("  CELL_ABORT" if row["cell_abort"] else "")
+    )
+    return row
+
+
+def _ext_out_h5(tag: str, f_max: float | None) -> Path:
+    if f_max is not None:
+        return _OUT / f"{tag}_f{f_max / 1000.0:g}k.h5"
+    return _OUT / f"{tag}.h5"
+
+
+def _ext_report_stem(n: int | None, f_max: float | None) -> str:
+    if f_max is not None and n is not None:
+        return f"c13a_f{f_max / 1000.0:g}k_n{n}"
+    if f_max is not None:
+        return f"c13a_f{f_max / 1000.0:g}k"
+    return f"c13a_n{n}"
+
+
+def _run_extended(args: argparse.Namespace) -> None:
+    n_list = [args.n] if args.n is not None else list(_NS)
+    f_max = args.f_max
+    freqs = _ext_freqs(f_max) if f_max is not None else _FREQS_C13A
+    single_n = args.n is not None
+    rho, c, src = _air_and_source()
+
+    _OUT.mkdir(parents=True, exist_ok=True)
+
+    print(f"=== extended mode (A6b-1): n={n_list} f_max={f_max} preflight_only={args.preflight_only} ===")
+
+    pairs: dict[int, tuple[Config, Config, float, float, Path, Path]] = {}
+    for n in n_list:
+        sphere_cfg, free_cfg, h_run, cfl_run = _ext_pair_cfg(n, f_max, args.cfl)
+        sp_out = _ext_out_h5(f"sphere_n{n}", f_max)
+        fp_out = _ext_out_h5(f"free_n{n}", f_max)
+        pairs[n] = (sphere_cfg, free_cfg, h_run, cfl_run, sp_out, fp_out)
+
+    if args.preflight_only:
+        print("\n--preflight-only: planned runs, no FDTD")
+        for n in n_list:
+            sphere_cfg, free_cfg, _h_run, _cfl_run, _sp_out, _fp_out = pairs[n]
+            _ext_preflight_row(f"sphere_n{n}", sphere_cfg)
+            _ext_preflight_row(f"free_n{n}", free_cfg)
+        return
+
+    t_all = time.perf_counter()
+    with keep_awake("step10b2 c13a_c16 extended"):
+        for n in n_list:
+            sphere_cfg, free_cfg, _h_run, _cfl_run, sp_out, fp_out = pairs[n]
+            for label, cfg, out in ((f"sphere_n{n}", sphere_cfg, sp_out), (f"free_n{n}", free_cfg, fp_out)):
+                if out.is_file():
+                    print(f"\n>>> skip {label} (existing {out.name})")
+                    continue
+                _run_labeled(label, cfg, out)
+    print(f"total wall {time.perf_counter() - t_all:.1f} s")
+
+    primary_n = n_list[0] if single_n else (9 if 9 in n_list else n_list[0])
+    _sphere_cfg, _free_cfg, h_run, cfl_run, sp_out, fp_out = pairs[primary_n]
+
+    c13a = _collect_ratio_block(
+        sp_out,
+        fp_out,
+        freqs,
+        _CENTER,
+        rho,
+        c,
+        src,
+        include_abs_solo=True,
+        theory_hc=(h_run, cfl_run),
+        drop_probes=_EXT_DROP_PROBES,
+    )
+
+    free_tier = _free_tier_block(
+        fp_out, freqs, src, rho, c, h_run, cfl_run, drop_probes=_EXT_DROP_PROBES
+    )
+
+    g1_worst_db = 0.0
+    g1_worst_deg = 0.0
+    g1_loc_db: tuple[str, Any] | None = None
+    g1_loc_deg: tuple[str, Any] | None = None
+    g1_f_db: float | None = None
+    g1_f_deg: float | None = None
+    g2_worst_db = 0.0
+    g2_loc_db: tuple[str, Any] | None = None
+    g2_f_db: float | None = None
+    for label, rows_ in (("probe", c13a["probes"]), ("far", c13a["far_field"])):
+        for block in rows_:
+            f_hz = block["f_hz"]
+            for e in block["entries"]:
+                tag = e.get("probe", e.get("dir"))
+                adb = abs(e["db"])
+                adeg = abs(e["deg"])
+                if adb > g2_worst_db:
+                    g2_worst_db, g2_loc_db, g2_f_db = adb, (label, tag), f_hz
+                if f_hz <= _EXT_G1_FMAX:
+                    if adb > g1_worst_db:
+                        g1_worst_db, g1_loc_db, g1_f_db = adb, (label, tag), f_hz
+                    if adeg > g1_worst_deg:
+                        g1_worst_deg, g1_loc_deg, g1_f_deg = adeg, (label, tag), f_hz
+    g1_pass = g1_worst_db <= _EXT_G1_DB and g1_worst_deg <= _EXT_G1_DEG
+    g2_pass = g2_worst_db <= _EXT_G2_DB
+
+    g3_worst = 0.0
+    g3_loc: tuple[str, Any] | None = None
+    g3_f: float | None = None
+    for block in free_tier["entries"]:
+        f_hz = block["f_hz"]
+        for e in block["entries"]:
+            ares = abs(e["resid_deg"])
+            if ares > g3_worst:
+                g3_worst, g3_loc, g3_f = ares, ("probe", e["probe"]), f_hz
+    g3_pass = g3_worst <= _EXT_G3_DEG
+
+    overall_pass = g1_pass and g2_pass and g3_pass
+    print(
+        f"\nG1 (f<={_EXT_G1_FMAX:.0f} Hz, vs exact): worst dB={g1_worst_db:.4f} @ {g1_loc_db} "
+        f"f={g1_f_db}  worst deg={g1_worst_deg:.2f} @ {g1_loc_deg} f={g1_f_deg}  "
+        f"{'PASS' if g1_pass else 'FAIL'}"
+    )
+    print(
+        f"G2 (all f, vs exact): worst dB={g2_worst_db:.4f} @ {g2_loc_db} f={g2_f_db}  "
+        f"{'PASS' if g2_pass else 'FAIL'}"
+    )
+    print(
+        f"G3 (free_tier residual, all f): worst |resid_deg|={g3_worst:.3f} @ {g3_loc} f={g3_f}  "
+        f"{'PASS' if g3_pass else 'FAIL'}"
+    )
+    print(f"C13a-20k overall {'PASS' if overall_pass else 'FAIL'}")
+
+    worst_probe_hi = 0.0
+    worst_ff_hi = 0.0
+    for block in c13a["probes"]:
+        if block["f_hz"] > _EXT_G1_FMAX:
+            for e in block["entries"]:
+                worst_probe_hi = max(worst_probe_hi, abs(e["deg"]))
+    for block in c13a["far_field"]:
+        if block["f_hz"] > _EXT_G1_FMAX:
+            for e in block["entries"]:
+                worst_ff_hi = max(worst_ff_hi, abs(e["deg"]))
+    print(
+        f"report only: ratio phase above 6 kHz, worst probe {worst_probe_hi:.2f} deg, "
+        f"worst far field {worst_ff_hi:.2f} deg"
+    )
+    worst_free_db = max(
+        (abs(e["db"]) for block in free_tier["entries"] for e in block["entries"]),
+        default=0.0,
+    )
+    print(f"free-field level (report): worst {worst_free_db:.4f} dB")
+
+    print("\ntheory (axis eps):")
+    print(f"{'f_hz':>8} {'meas_dB':>9} {'theory_dB':>10} {'mvt_dB':>8} "
+          f"{'meas_deg':>9} {'theory_deg':>11} {'mvt_deg':>9}")
+    worst_lo = {"db": 0.0, "deg": 0.0}
+    worst_hi = {"db": 0.0, "deg": 0.0}
+    for label, rows in (("probe", c13a["probes"]), ("far", c13a["far_field"])):
+        for block in rows:
+            f_hz = block["f_hz"]
+            bucket = worst_lo if f_hz <= 10000.0 else worst_hi
+            for e in block["entries"]:
+                bucket["db"] = max(bucket["db"], abs(e["db"]))
+                bucket["deg"] = max(bucket["deg"], abs(e["deg"]))
+                tag = e.get("probe", e.get("dir"))
+                print(
+                    f"{f_hz:8.0f} {e['db']:+9.4f} {e.get('theory_db', float('nan')):+10.4f} "
+                    f"{e.get('vs_theory_db', float('nan')):+8.4f} "
+                    f"{e['deg']:+9.2f} {e.get('theory_deg', float('nan')):+11.2f} "
+                    f"{e.get('vs_theory_deg', float('nan')):+9.2f}  [{label} {tag}]"
+                )
+    print(
+        f"worst f<=10kHz: dB={worst_lo['db']:.4f} deg={worst_lo['deg']:.2f}  "
+        f"worst 10<f<=F: dB={worst_hi['db']:.4f} deg={worst_hi['deg']:.2f}"
+    )
+
+    results: dict[str, Any] = {
+        "mode": "extended_A6b_1",
+        "n": n_list,
+        "f_max_hz": f_max,
+        "cfl_safety": cfl_run,
+        "h_m": h_run,
+        "c13a": c13a,
+        "c16": {"skipped": True},
+        "shift_spread": {"skipped": True},
+        "free_tier": free_tier,
+        "gates": {
+            "g1_pass": g1_pass,
+            "g2_pass": g2_pass,
+            "g3_pass": g3_pass,
+            "pass": bool(overall_pass),
+            "g1_worst_db": g1_worst_db,
+            "g1_worst_deg": g1_worst_deg,
+            "g2_worst_db": g2_worst_db,
+            "g3_worst_resid_deg": g3_worst,
+        },
+    }
+    report_stem = _ext_report_stem(args.n, f_max)
+    json_path = _OUT / f"{report_stem}.json"
+    png_path = _OUT / f"{report_stem}.png"
+    json_path.write_text(
+        json.dumps(to_json_safe(_json_complex_safe(results)), indent=2),
+        encoding="utf-8",
+    )
+
+    fig, axes = plt.subplots(1, 3, figsize=(14, 3.8))
+    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+    for qi in range(5):
+        if qi in _EXT_DROP_PROBES:
+            continue
+        col = colors[qi % len(colors)]
+        meas_db = [next(e["db"] for e in b["entries"] if e["probe"] == qi) for b in c13a["probes"]]
+        theo_db = [next(e["theory_db"] for e in b["entries"] if e["probe"] == qi) for b in c13a["probes"]]
+        meas_deg = [next(e["deg"] for e in b["entries"] if e["probe"] == qi) for b in c13a["probes"]]
+        theo_deg = [next(e["theory_deg"] for e in b["entries"] if e["probe"] == qi) for b in c13a["probes"]]
+        axes[0].plot(freqs, np.abs(meas_db), "-o", color=col, ms=3, label=f"P{qi}")
+        axes[0].plot(freqs, np.abs(theo_db), "--", color=col)
+        axes[1].plot(freqs, np.abs(meas_deg), "-o", color=col, ms=3, label=f"P{qi}")
+        axes[1].plot(freqs, np.abs(theo_deg), "--", color=col)
+    axes[0].set_xlabel("f [Hz]")
+    axes[0].set_ylabel("|ratio error| [dB]")
+    axes[0].set_title("probes: meas (solid) vs theory (dashed)")
+    axes[0].legend(fontsize=6, ncol=2)
+    axes[1].set_xlabel("f [Hz]")
+    axes[1].set_ylabel("|ratio error| [deg]")
+    axes[1].set_title("probes: meas (solid) vs theory (dashed)")
+    axes[1].legend(fontsize=6, ncol=2)
+
+    ax2b = axes[2].twinx()
+    for di, (dname, _u) in enumerate(_FAR_DIRS):
+        col = colors[di % len(colors)]
+        meas_db = [next(e["db"] for e in b["entries"] if e["dir"] == dname) for b in c13a["far_field"]]
+        theo_db = [next(e["theory_db"] for e in b["entries"] if e["dir"] == dname) for b in c13a["far_field"]]
+        meas_deg = [next(e["deg"] for e in b["entries"] if e["dir"] == dname) for b in c13a["far_field"]]
+        theo_deg = [next(e["theory_deg"] for e in b["entries"] if e["dir"] == dname) for b in c13a["far_field"]]
+        axes[2].plot(freqs, np.abs(meas_db), "-o", color=col, ms=3, label=f"{dname} dB")
+        axes[2].plot(freqs, np.abs(theo_db), "--", color=col)
+        ax2b.plot(freqs, np.abs(meas_deg), "-s", color=col, ms=3, alpha=0.5)
+        ax2b.plot(freqs, np.abs(theo_deg), ":", color=col, alpha=0.5)
+    axes[2].set_xlabel("f [Hz]")
+    axes[2].set_ylabel("|dB| (solid/dashed)")
+    ax2b.set_ylabel("|deg| (dotted markers)")
+    axes[2].set_title("far-field: meas vs theory")
+    axes[2].legend(fontsize=6)
+
+    fig.tight_layout()
+    fig.savefig(png_path, dpi=150)
+    plt.close(fig)
+    print(f"wrote {json_path}  {png_path}")
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -759,7 +1205,31 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="Run only missing sphere_n9/free_n9 at cfl 0.7 and 0.5; report 0.99/0.7/0.5",
     )
+    parser.add_argument(
+        "--f-max",
+        type=float,
+        default=None,
+        metavar="F",
+        help="A6b-1: set band.f_max=F on every run this invocation launches; extends the "
+        "C13a frequency sweep and adds a theory-vs-measured report (report-only gate)",
+    )
+    parser.add_argument(
+        "--n",
+        type=int,
+        default=None,
+        metavar="N",
+        help="A6b-1: run only sphere_n{N}/free_n{N} (h = 0.05/N); skips C16 and shift runs",
+    )
+    parser.add_argument(
+        "--preflight-only",
+        action="store_true",
+        help="A6b-1: print preflight for the planned runs and exit; no FDTD",
+    )
     args = parser.parse_args(argv)
+
+    if args.f_max is not None or args.n is not None or args.preflight_only:
+        _run_extended(args)
+        return
 
     cfl_override = args.cfl
     file_suffix = _cfl_suffix(cfl_override) if cfl_override is not None else ""
