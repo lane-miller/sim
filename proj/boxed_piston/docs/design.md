@@ -391,6 +391,8 @@ bempp-cl dense Burton–Miller, P1/DP0, Neumann data $v\,\hat e\cdot\hat n$ on t
 $$\text{RSS}\approx0.5\ \text{GB}+140\ \text{B}\cdot n_v^2,\qquad t_{\text{asm}}\approx125\ \text{s}\cdot(n_{\text{tri}}/5120)^2 .$$
 Lean in-place LHS assembly; default `--max-gb 3`. Large models are capped at 2 kHz (> 8 GB or FMM needed above).
 
+On M (A6c), measured assembly was 77 s at 5034 triangles and 208 s at 10000 (model 121 s and 477 s); the time model is conservative at this size. 5 kHz at epw 8 (model 4.0 GB) ran with `--max-gb 4.5`; RSS was not measured.
+
 ### 8.2 Mesh [A18–A20]
 - **Input:** `bem_ref.bem_geometry(cfg, bem_tol_m=2.5e-4, bem_angular_deg=10, outline_tol_m=5e-5)`: solids re-tessellated at 0.25 mm sag / 10° so chords ≈ the target edge; flat radiator outlines stay fine.
 - **Mesher** (`post/bem_mesher.py`; agent edits are denied): planar patches ($\hat n\cdot\hat n_0\ge1-10^{-12}$, same mesh3d tag); one shared split list per inter-patch edge (conforming by construction); flat radiator outlines as constraint polylines in their host patch; constraint segments split until Gabriel; lattice at 0.85·h (0.85·h_rad inside radiators); `scipy.spatial.Delaunay`; repair of zero-area Qhull triangles from the outside in, with greedy ear clipping as fallback for boundary-only patches; convex ring-free patches skip Gabriel splitting; curved facets already under target are kept; per-face target array (h_gap).
@@ -424,6 +426,7 @@ C1–C11 (v0.2) stay green unchanged. Numbers and plots: `docs/validation.md`.
 | **C12(b)** STEP | STEP c09 | s3p | ≤ 1e-9 relative | Pass |
 | **C13a** sphere, point source | a = 50 mm, source 50 mm off surface; cfl 0.7 | Analytic series, scattering ratio vs a free-field run | Probes and far field ≤ 0.1 dB / 1° at n = 9 (ppw ≈ 20 at 3 kHz) | Pass |
 | **C13a-20k** sphere, point source, full band | As C13a; n = 36 (ppw 12.3 at 20 kHz), auto cfl 0.7, free run matched; P0 dropped | Analytic series; exact Yee dispersion (free tier) | Ratio ≤ 0.1 dB / 1° to 6 kHz; level ≤ 1.0 dB to 20 kHz; free-field phase vs Yee ≤ 0.5° | Pass |
+| **A6c** M vs BEM, full-band path | m_cyl.json; ppw 12 at 20 kHz (h 1.429 mm); pickup order 2 | BEM, epw 8, at 3 and 5 kHz | e_z ≤ 2 %, C9 field; pickup order [2] | Pass |
 | **C13b** cap on sphere | a = 0.1 m, θ₀ = 15°, `uniform_normal` | Morse & Ingard cap | FDTD: e_z ≤ 1%, far field ≤ 0.2 dB / 1° at h = 2.5 mm. BEM: field ≤ 0.1 dB / 1°, e_z ≤ 1% with a refinement trend | Pass |
 | **C14** cylinder end-piston | d 0.10 × L 0.50, piston d 0.098 | BEM; L–S report-only | e_z ≤ 2%, C9 field; end correction $|\delta_F-\delta_B|/\delta_B\le2\%$ | Accepted; exception: on-axis 0.115 dB at 2 kHz |
 | **C15** BEM on CAD | c09_dome (STEP, axial) | BEM | e_z ≤ 2%, C9 field | Pass |

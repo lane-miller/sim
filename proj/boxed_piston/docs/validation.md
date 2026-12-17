@@ -131,6 +131,28 @@ to 0.2° at 20 kHz (P4: −32.46° vs −32.52°). Creeping paths into the shado
 
 ---
 
+## A6c M vs BEM (full-band path)
+
+Setup: `configs/showcase/m_cyl.json`: parametric cylinder d 0.20 × L 0.30 m, circular radiator d 0.13 m on the +z end; band 50 Hz–20 kHz, ppw 12 at f_max → h = 1.429 mm; grid 192×192×262 (9.66 M cells), 8111 steps, stepping 196 s. Pickup order resolved [2], source "default".
+
+BEM: bempp-cl Burton–Miller, epw 8 at each solve frequency, h_rad 5 mm, far field at 2 m, θ = 0, 45, 90, 135, 180° in the x–z plane. Script `showcase/a6c_m_bem.py` (FDTD and BEM in separate invocations: `--fdtd-only`, then `--reuse-fdtd`; 5 kHz needs `--max-gb 4.5`).
+
+| f | ka | BEM n_tri | \|z\| FDTD | \|z\| BEM | e_z | On-axis | Directivity max |
+|---|---|---|---|---|---|---|---|
+| 3 kHz | 3.6 | 5034 | 0.99117 | 0.98958 | 0.44 % | 0.013 dB / 0.07° | 0.063 dB (90°) |
+| 5 kHz | 6.0 | 10000 | 1.05099 | 1.05059 | 0.13 % | 0.011 dB / 0.15° | 0.113 dB (180°) |
+
+Gates: e_z ≤ 2 %, on-axis ≤ 0.1 dB, directivity ≤ 0.3 dB (C9_TOL); pickup order == [2]. On-axis phase is report only. **Pass.**
+
+e_z is below the 0.7–0.9 % curved-geometry BEM bias, consistent with a flat radiator with an exact outline; the 2–20 kHz range above the BEM frequencies is covered analytically by C6-baffle-20k and C13a-20k.
+
+```
+python proj/boxed_piston/showcase/a6c_m_bem.py --fdtd-only
+python proj/boxed_piston/showcase/a6c_m_bem.py --reuse-fdtd --bem-freqs 3000,5000 --bem-epw 8,8 --max-gb 4.5
+```
+
+---
+
 ## C13b Cap on a sphere
 
 a = 0.1 m, cap half-angle θ₀ = 15°, `uniform_normal` motion; STEP fixture `sphere_cap` [A18, A19]. Reference: Morse & Ingard §7.2,
